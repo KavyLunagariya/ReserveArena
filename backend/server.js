@@ -214,8 +214,8 @@ app.get('/api/bookings', async (req, res) => {
 // POST /api/bookings
 app.post('/api/bookings', async (req, res) => {
   try {
-    const userId = Number(req.body?.user_id)
-    const arenaId = Number(req.body?.arena_id)
+    const userId = Number(req.body?.user_id ?? req.body?.userId)
+    const arenaId = Number(req.body?.arena_id ?? req.body?.arenaId)
     const date = String(req.body?.date || '').trim()
     const slot = String(req.body?.slot || '').trim()
     const equipment = Array.isArray(req.body?.equipment) ? req.body.equipment : []
@@ -242,25 +242,30 @@ app.post('/api/bookings', async (req, res) => {
       arena_id: arenaId,
       date,
       slot,
-      status: { $ne: 'Cancelled' },
+      status: { $regex: /^confirmed$/i },
     }).lean()
 
     if (conflict) {
       return res.status(409).json({
-        detail: `${arena.name} on ${date} at ${slot} is already booked.`,
+        detail: 'This time slot is already reserved',
       })
     }
 
     const isPeak = slot === '07:00 PM' || slot === '09:00 PM'
     const basePrice = isPeak ? arena.peak_rate : arena.base_rate
     const equipmentTotal = equipment.reduce(
-      (sum, item) => sum + (Number(item?.price) || 0),
+      (sum, item) => sum + Math.max(0, Number(item?.price) || 0),
       0
     )
+    const authoritativeAmount = basePrice + equipmentTotal
+    const requestedAmount = Number(req.body?.amount)
     const amount =
-      req.body?.amount !== undefined && req.body?.amount !== null
-        ? Number(req.body.amount)
-        : basePrice + equipmentTotal
+      req.body?.amount !== undefined &&
+      req.body?.amount !== null &&
+      Number.isFinite(requestedAmount) &&
+      requestedAmount >= basePrice
+        ? requestedAmount
+        : authoritativeAmount
 
     const nextId = await getNextSequentialId(Booking)
     const created = await Booking.create({
@@ -279,7 +284,7 @@ app.post('/api/bookings', async (req, res) => {
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({
-        detail: 'This arena slot is already booked.',
+        detail: 'This time slot is already reserved',
       })
     }
     return res.status(500).json({ detail: 'Failed to create booking.' })
