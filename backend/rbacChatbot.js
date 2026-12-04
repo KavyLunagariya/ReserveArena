@@ -6,9 +6,39 @@ const BLOCKED_KEYWORDS_REGEX =
 const NO_DB_MATCH_REPLY =
   'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
 
-function buildResponse({ reply, query, blocked = false }) {
+function formatINR(value) {
+  const num = Number(value || 0)
+  const prefix = num < 0 ? '-' : ''
+  return `${prefix}₹${Math.abs(num).toLocaleString('en-IN')}`
+}
+
+function formatNiceDate(rawDate) {
+  const str = String(rawDate || '').trim()
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str)
+  if (!match) return str
+  const date = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+  )
+  return date.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  })
+}
+
+function buildResponse({
+  reply,
+  query,
+  blocked = false,
+  summary = null,
+  items = null,
+}) {
   return {
     reply,
+    ...(summary ? { summary } : {}),
+    ...(Array.isArray(items) ? { items } : {}),
     query_executed: query,
     sql_query: query,
     blocked,
@@ -35,23 +65,36 @@ async function handleAdminQuery(q) {
     if (rows.length === 0) {
       return buildResponse({
         query,
-        reply: 'The bookings collection currently has 0 confirmed records, so confirmed arena revenue is ₹0.',
+        reply:
+          'The bookings collection currently has 0 confirmed records, so confirmed arena revenue is ₹0.',
       })
     }
 
-    const list = rows
-      .map(
-        (r) =>
-          `${r._id}: ₹${Number(r.revenue).toLocaleString('en-IN')} (${r.bookings} confirmed booking${r.bookings === 1 ? '' : 's'})`
-      )
-      .join('; ')
+    const totalRevenue = rows.reduce((sum, r) => sum + Number(r.revenue || 0), 0)
+    const lines = rows.map(
+      (r) =>
+        `• ${r._id}: ${formatINR(r.revenue)} (${r.bookings} confirmed booking${
+          r.bookings === 1 ? '' : 's'
+        })`
+    )
+
     return buildResponse({
       query,
-      reply: `Live confirmed revenue breakdown by arena: ${list}.`,
+      summary: {
+        title: 'Confirmed Revenue by Arena',
+        subtitle: `${rows.length} arena(s) · Total ${formatINR(totalRevenue)}`,
+      },
+      items: rows.map((r) => ({
+        type: 'revenue_arena',
+        title: r._id,
+        subtitle: `${r.bookings} confirmed booking${r.bookings === 1 ? '' : 's'}`,
+        amount: Number(r.revenue || 0),
+      })),
+      reply: `Confirmed Revenue Breakdown:\n${lines.join('\n')}`,
     })
   }
 
-  // 2. Net Profit (Confirmed Revenue - Expenses, plus pending count)
+  // 2. Net Profit & Financial Summary (Confirmed Revenue - Expenses, plus pending value)
   if (/\b(profit|net|margin)\b/.test(q)) {
     const query =
       "Booking.aggregate([{ $group: { _id: { $toLower: '$status' }, amount: { $sum: '$amount' }, count: { $sum: 1 } } }]); Expense.aggregate([{ $group: { _id: null, totalExpenses: { $sum: '$amount' }, count: { $sum: 1 } } }])"
@@ -80,14 +123,57 @@ async function handleAdminQuery(q) {
     const pendingRow = statusRows.find((r) => r._id === 'pending')
     const grossRevenue = Number(confirmedRow?.amount || 0)
     const confirmedCount = Number(confirmedRow?.count || 0)
+    const pendingValue = Number(pendingRow?.amount || 0)
     const pendingCount = Number(pendingRow?.count || 0)
     const totalExpenses = Number(expRows[0]?.totalExpenses || 0)
     const expenseCount = Number(expRows[0]?.count || 0)
     const netProfit = grossRevenue - totalExpenses
 
+    const items = [
+      {
+        type: 'metric',
+        label: 'Confirmed Gross Revenue',
+        value: formatINR(grossRevenue),
+        note: `${confirmedCount} confirmed booking${confirmedCount === 1 ? '' : 's'}`,
+        tone: 'emerald',
+      },
+      {
+        type: 'metric',
+        label: 'Pending Approval Value',
+        value: formatINR(pendingValue),
+        note: `${pendingCount} pending slot${pendingCount === 1 ? '' : 's'}`,
+        tone: 'amber',
+      },
+      {
+        type: 'metric',
+        label: 'Total Expenses',
+        value: formatINR(totalExpenses),
+        note: `${expenseCount} expense record${expenseCount === 1 ? '' : 's'}`,
+        tone: 'rose',
+      },
+      {
+        type: 'metric',
+        label: 'Net Profit',
+        value: formatINR(netProfit),
+        note: 'Confirmed Revenue − Expenses',
+        tone: netProfit >= 0 ? 'emerald' : 'rose',
+      },
+    ]
+
     return buildResponse({
       query,
-      reply: `Live financial summary: Confirmed gross revenue is ₹${grossRevenue.toLocaleString('en-IN')} (${confirmedCount} confirmed, ${pendingCount} pending approval), total expenses are ₹${totalExpenses.toLocaleString('en-IN')} (${expenseCount} record(s)), and net profit is ${netProfit < 0 ? '-' : ''}₹${Math.abs(netProfit).toLocaleString('en-IN')}.`,
+      summary: {
+        title: 'Owner Financial Summary',
+        subtitle: `${confirmedCount} Confirmed · ${pendingCount} Pending · ${expenseCount} Expenses`,
+      },
+      items,
+      reply: [
+        'Owner Financial Summary:',
+        `• Confirmed Gross Revenue: ${formatINR(grossRevenue)} (${confirmedCount} confirmed)`,
+        `• Pending Approval Value: ${formatINR(pendingValue)} (${pendingCount} pending)`,
+        `• Total Expenses: ${formatINR(totalExpenses)} (${expenseCount} record(s))`,
+        `• Net Profit: ${formatINR(netProfit)}`,
+      ].join('\n'),
     })
   }
 
@@ -109,6 +195,7 @@ async function handleAdminQuery(q) {
     const pendingRow = statusRows.find((r) => r._id === 'pending')
     const grossRevenue = Number(confirmedRow?.amount || 0)
     const confirmedCount = Number(confirmedRow?.count || 0)
+    const pendingValue = Number(pendingRow?.amount || 0)
     const pendingCount = Number(pendingRow?.count || 0)
 
     if (confirmedCount === 0 && pendingCount === 0) {
@@ -120,20 +207,50 @@ async function handleAdminQuery(q) {
 
     return buildResponse({
       query,
-      reply: `Live confirmed gross revenue is ₹${grossRevenue.toLocaleString('en-IN')} across ${confirmedCount} confirmed booking(s) (${pendingCount} pending booking(s) excluded until confirmed).`,
+      summary: {
+        title: 'Revenue Summary',
+        subtitle: `${confirmedCount} Confirmed · ${pendingCount} Pending`,
+      },
+      items: [
+        {
+          type: 'metric',
+          label: 'Confirmed Gross Revenue',
+          value: formatINR(grossRevenue),
+          note: `${confirmedCount} confirmed booking${confirmedCount === 1 ? '' : 's'}`,
+          tone: 'emerald',
+        },
+        {
+          type: 'metric',
+          label: 'Pending Approval Value',
+          value: formatINR(pendingValue),
+          note: `${pendingCount} excluded until confirmed`,
+          tone: 'amber',
+        },
+      ],
+      reply: [
+        'Revenue Summary:',
+        `• Confirmed Gross Revenue: ${formatINR(grossRevenue)} (${confirmedCount} confirmed)`,
+        `• Pending Approval Value: ${formatINR(pendingValue)} (${pendingCount} awaiting approval)`,
+      ].join('\n'),
     })
   }
 
   // 4. Expenses by category & total
   if (/\b(expense|expenses|cost|costs|maintenance|wages|electricity|spend)\b/.test(q)) {
     const query =
-      'Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 }).sort({ date: -1 }); Expense.aggregate([{ $group: { _id: "$category", total: { $sum: "$amount" } } }])'
+      'Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 }).sort({ date: -1 }); Expense.aggregate([{ $group: { _id: "$category", total: { $sum: "$amount" }, count: { $sum: 1 } } }])'
     const [rows, categoryAgg] = await Promise.all([
       Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 })
         .sort({ date: -1, id: -1 })
         .lean(),
       Expense.aggregate([
-        { $group: { _id: '$category', total: { $sum: '$amount' } } },
+        {
+          $group: {
+            _id: '$category',
+            total: { $sum: '$amount' },
+            count: { $sum: 1 },
+          },
+        },
         { $sort: { total: -1 } },
       ]),
     ])
@@ -146,12 +263,23 @@ async function handleAdminQuery(q) {
     }
 
     const grandTotal = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
-    const breakdown = categoryAgg
-      .map((c) => `${c._id}: ₹${Number(c.total).toLocaleString('en-IN')}`)
-      .join('; ')
+    const lines = categoryAgg.map(
+      (c) => `• ${c._id}: ${formatINR(c.total)} (${c.count} entry${c.count === 1 ? '' : 's'})`
+    )
+
     return buildResponse({
       query,
-      reply: `Total operational expenses: ₹${grandTotal.toLocaleString('en-IN')} across ${rows.length} record(s). By category: ${breakdown}.`,
+      summary: {
+        title: 'Operational Expenses',
+        subtitle: `${rows.length} record(s) · Total ${formatINR(grandTotal)}`,
+      },
+      items: categoryAgg.map((c) => ({
+        type: 'expense',
+        title: c._id,
+        subtitle: `${c.count} expense record${c.count === 1 ? '' : 's'}`,
+        amount: Number(c.total || 0),
+      })),
+      reply: `Operational Expenses (Total ${formatINR(grandTotal)}):\n${lines.join('\n')}`,
     })
   }
 
@@ -161,6 +289,10 @@ async function handleAdminQuery(q) {
     const playerCount = await User.countDocuments({ role: 'user' })
     return buildResponse({
       query,
+      summary: {
+        title: 'Registered Players',
+        subtitle: `${playerCount} active player account${playerCount === 1 ? '' : 's'}`,
+      },
       reply: `There are currently ${playerCount} registered player account(s) in the users collection.`,
     })
   }
@@ -179,12 +311,21 @@ async function handleAdminQuery(q) {
       })
     }
 
-    const list = rows
-      .map((r) => `${r.name} (₹${Number(r.price).toLocaleString('en-IN')})`)
-      .join(', ')
+    const lines = rows.map((r) => `• ${r.name} — ${formatINR(r.price)} / slot`)
     return buildResponse({
       query,
-      reply: `Live equipment add-ons (${rows.length}): ${list}.`,
+      summary: {
+        title: 'Equipment Add-Ons',
+        subtitle: `${rows.length} rental item(s) available`,
+      },
+      items: rows.map((r) => ({
+        type: 'equipment',
+        id: r.id,
+        title: r.name,
+        price: Number(r.price || 0),
+        unit: 'per slot',
+      })),
+      reply: `Equipment Add-Ons (${rows.length}):\n${lines.join('\n')}`,
     })
   }
 
@@ -206,28 +347,52 @@ async function handleAdminQuery(q) {
       })
     }
 
-    const list = rows
-      .map(
-        (r) =>
-          `${r.name} (${r.sport}: ₹${r.base_rate}/hr base, ₹${r.peak_rate}/hr peak, ★${r.rating})`
-      )
-      .join('; ')
+    const lines = rows.map(
+      (r) =>
+        `• ${r.name} (${r.sport}) — Standard: ${formatINR(r.base_rate)}/hr · Peak: ${formatINR(r.peak_rate)}/hr · ★${r.rating}`
+    )
     return buildResponse({
       query,
-      reply: `Live arenas (${rows.length}): ${list}.`,
+      summary: {
+        title: 'ReserveArena Facilities & Turf Rates',
+        subtitle: `${rows.length} active arenas · Hourly pricing`,
+      },
+      items: rows.map((r) => ({
+        type: 'arena',
+        title: r.name,
+        sport: r.sport,
+        baseRate: Number(r.base_rate || 0),
+        peakRate: Number(r.peak_rate || 0),
+        rating: r.rating,
+        unit: 'per hour',
+      })),
+      reply: `Live ReserveArena Rates:\n${lines.join('\n')}`,
     })
   }
 
-  // 8. Bookings & status overview (pending, confirmed, cancelled)
+  // 8. Bookings & Booked Slots overview (with player contact details for Admin)
   if (/\b(booking|bookings|reservation|reservations|slot|slots|booked|schedule|pending|confirmed|cancelled)\b/.test(q)) {
     const query =
-      'Booking.find({}, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })'
-    const rows = await Booking.find(
-      {},
-      { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
-    )
-      .sort({ date: 1, slot: 1 })
-      .lean()
+      'Booking.find({}, { _id: 0, id: 1, user_id: 1, userPhone: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ id: -1 })'
+    const [rows, users] = await Promise.all([
+      Booking.find(
+        {},
+        {
+          _id: 0,
+          id: 1,
+          user_id: 1,
+          userPhone: 1,
+          arena_name: 1,
+          date: 1,
+          slot: 1,
+          amount: 1,
+          status: 1,
+        }
+      )
+        .sort({ id: -1 })
+        .lean(),
+      User.find({}, { _id: 0, id: 1, name: 1, phone: 1 }).lean(),
+    ])
 
     if (rows.length === 0) {
       return buildResponse({
@@ -235,6 +400,8 @@ async function handleAdminQuery(q) {
         reply: 'The bookings collection currently has 0 records.',
       })
     }
+
+    const userById = new Map(users.map((u) => [u.id, u]))
 
     let confirmedCount = 0
     let pendingCount = 0
@@ -246,17 +413,61 @@ async function handleAdminQuery(q) {
       else pendingCount += 1
     }
 
-    const preview = rows
-      .slice(0, 5)
-      .map(
-        (r) =>
-          `#${r.id} ${r.arena_name} on ${r.date} at ${r.slot} (₹${Number(r.amount).toLocaleString('en-IN')}, ${String(r.status).toUpperCase()})`
-      )
-      .join('; ')
-    const extra = rows.length > 5 ? ` (showing 5 of ${rows.length})` : ''
+    const wantsConfirmedOnly =
+      /\b(confirmed|booked\s+slots?)\b/.test(q) &&
+      !/\b(all|pending|cancelled)\b/.test(q)
+    const wantsPendingOnly =
+      /\bpending\b/.test(q) && !/\b(all|confirmed|cancelled)\b/.test(q)
+
+    const filteredRows = wantsConfirmedOnly
+      ? rows.filter((r) => String(r.status || '').toLowerCase() === 'confirmed')
+      : wantsPendingOnly
+      ? rows.filter((r) => String(r.status || '').toLowerCase() === 'pending')
+      : rows
+
+    const displayRows = filteredRows.slice(0, 10)
+    const items = displayRows.map((r) => {
+      const owner = userById.get(r.user_id)
+      return {
+        type: 'booking',
+        id: r.id,
+        arenaName: r.arena_name,
+        date: formatNiceDate(r.date),
+        rawDate: r.date,
+        slot: r.slot,
+        amount: Number(r.amount || 0),
+        status: String(r.status || 'pending').toLowerCase(),
+        userName: owner?.name || `Member #${r.user_id}`,
+        userPhone: r.userPhone || owner?.phone || '',
+      }
+    })
+
+    const heading = wantsConfirmedOnly
+      ? `Confirmed Booked Slots (${confirmedCount} of ${rows.length} Total)`
+      : wantsPendingOnly
+      ? `Pending Approval Slots (${pendingCount} of ${rows.length} Total)`
+      : `All Club Bookings — ${rows.length} Total`
+
+    const lines = items.map(
+      (b) =>
+        `• #${b.id} ${b.arenaName} — ${b.date} · ${b.slot} · ${formatINR(b.amount)} [${b.status.toUpperCase()}] (${b.userName}${b.userPhone ? ` · ${b.userPhone}` : ''})`
+    )
+
     return buildResponse({
       query,
-      reply: `Live bookings (${rows.length} total: ${confirmedCount} confirmed, ${pendingCount} pending, ${cancelledCount} cancelled)${extra}: ${preview}.`,
+      summary: {
+        title: heading,
+        subtitle: `${confirmedCount} Confirmed · ${pendingCount} Pending · ${cancelledCount} Cancelled${
+          filteredRows.length > displayRows.length
+            ? ` · Showing latest ${displayRows.length}`
+            : ''
+        }`,
+      },
+      items,
+      reply:
+        items.length > 0
+          ? `${heading}:\n${lines.join('\n')}`
+          : `${heading}: No matching records found.`,
     })
   }
 
@@ -283,12 +494,21 @@ async function handlePlayerQuery(q, user) {
       })
     }
 
-    const list = rows
-      .map((r) => `${r.name} (₹${Number(r.price).toLocaleString('en-IN')})`)
-      .join(', ')
+    const lines = rows.map((r) => `• ${r.name} — ${formatINR(r.price)} / slot`)
     return buildResponse({
       query,
-      reply: `Optional equipment add-ons (${rows.length}): ${list}.`,
+      summary: {
+        title: 'Optional Equipment Add-Ons',
+        subtitle: `${rows.length} rental item(s) available`,
+      },
+      items: rows.map((r) => ({
+        type: 'equipment',
+        id: r.id,
+        title: r.name,
+        price: Number(r.price || 0),
+        unit: 'per slot',
+      })),
+      reply: `Optional Equipment Add-Ons (${rows.length}):\n${lines.join('\n')}`,
     })
   }
 
@@ -310,15 +530,26 @@ async function handlePlayerQuery(q, user) {
       })
     }
 
-    const list = rows
-      .map(
-        (r) =>
-          `${r.name} (${r.sport} — ₹${r.base_rate}/hr base, ₹${r.peak_rate}/hr peak, ★${r.rating})`
-      )
-      .join('; ')
+    const lines = rows.map(
+      (r) =>
+        `• ${r.name} (${r.sport}) — Standard: ${formatINR(r.base_rate)}/hr · Peak: ${formatINR(r.peak_rate)}/hr · ★${r.rating}`
+    )
     return buildResponse({
       query,
-      reply: `Live ReserveArena facilities (${rows.length}): ${list}.`,
+      summary: {
+        title: 'ReserveArena Facilities & Turf Rates',
+        subtitle: `${rows.length} arenas · Standard & Peak hourly rates`,
+      },
+      items: rows.map((r) => ({
+        type: 'arena',
+        title: r.name,
+        sport: r.sport,
+        baseRate: Number(r.base_rate || 0),
+        peakRate: Number(r.peak_rate || 0),
+        rating: r.rating,
+        unit: 'per hour',
+      })),
+      reply: `Live ReserveArena Rates:\n${lines.join('\n')}`,
     })
   }
 
@@ -340,16 +571,31 @@ async function handlePlayerQuery(q, user) {
     if (rows.length === 0) {
       return buildResponse({
         query,
-        reply: 'The bookings collection currently has 0 reserved slots, so all schedule slots are open.',
+        reply:
+          'The bookings collection currently has 0 reserved slots, so all schedule slots are open.',
       })
     }
 
-    const list = rows
-      .map((r) => `${r.arena_name} on ${r.date} at ${r.slot} (${String(r.status).toUpperCase()})`)
-      .join('; ')
+    const displayRows = rows.slice(0, 12)
+    const items = displayRows.map((r) => ({
+      type: 'slot',
+      arenaName: r.arena_name,
+      date: formatNiceDate(r.date),
+      slot: r.slot,
+      status: String(r.status || 'pending').toLowerCase(),
+    }))
+    const lines = items.map(
+      (s) => `• ${s.arenaName} — ${s.date} · ${s.slot} [${s.status.toUpperCase()}]`
+    )
+
     return buildResponse({
       query,
-      reply: `Currently held time slots (${rows.length}): ${list}. All other weekly schedule slots are open.`,
+      summary: {
+        title: 'Currently Held Time Slots',
+        subtitle: `${rows.length} reserved slot(s) · All other schedule hours are Open`,
+      },
+      items,
+      reply: `Currently Held Time Slots (${rows.length}):\n${lines.join('\n')}`,
     })
   }
 
@@ -372,24 +618,38 @@ async function handlePlayerQuery(q, user) {
     if (count === 0) {
       return buildResponse({
         query,
-        reply: 'The bookings collection currently has 0 active reservations under your account (total: ₹0).',
+        reply:
+          'The bookings collection currently has 0 active reservations under your account (total: ₹0).',
       })
     }
 
     return buildResponse({
       query,
-      reply: `${user.name}, you have ${count} active booking(s) totaling ₹${totalSpent.toLocaleString('en-IN')}.`,
+      summary: {
+        title: `${user.name} — Spending Summary`,
+        subtitle: `${count} active reservation${count === 1 ? '' : 's'}`,
+      },
+      items: [
+        {
+          type: 'metric',
+          label: 'Total Active Spend',
+          value: formatINR(totalSpent),
+          note: `${count} active booking${count === 1 ? '' : 's'}`,
+          tone: 'emerald',
+        },
+      ],
+      reply: `${user.name}, you have ${count} active booking(s) totaling ${formatINR(totalSpent)}.`,
     })
   }
 
   // 5. Personal bookings (strictly scoped to user.id)
   if (/\b(booking|bookings|reservation|reservations|pass|passes|schedule|status|pending|confirmed|cancelled)\b/.test(q)) {
-    const query = `Booking.find({ user_id: ${uid} }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })`
+    const query = `Booking.find({ user_id: ${uid} }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ id: -1 })`
     const rows = await Booking.find(
       { user_id: uid },
       { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
     )
-      .sort({ date: 1, slot: 1 })
+      .sort({ id: -1 })
       .lean()
 
     if (rows.length === 0) {
@@ -399,15 +659,40 @@ async function handlePlayerQuery(q, user) {
       })
     }
 
-    const items = rows
-      .map(
-        (r) =>
-          `#${r.id} ${r.arena_name} on ${r.date} at ${r.slot} (₹${Number(r.amount).toLocaleString('en-IN')}, ${String(r.status).toUpperCase()})`
-      )
-      .join('; ')
+    let confirmedCount = 0
+    let pendingCount = 0
+    let cancelledCount = 0
+    for (const r of rows) {
+      const s = String(r.status || 'pending').toLowerCase()
+      if (s === 'confirmed') confirmedCount += 1
+      else if (s === 'cancelled') cancelledCount += 1
+      else pendingCount += 1
+    }
+
+    const items = rows.map((r) => ({
+      type: 'booking',
+      id: r.id,
+      arenaName: r.arena_name,
+      date: formatNiceDate(r.date),
+      rawDate: r.date,
+      slot: r.slot,
+      amount: Number(r.amount || 0),
+      status: String(r.status || 'pending').toLowerCase(),
+    }))
+
+    const lines = items.map(
+      (b) =>
+        `• #${b.id} ${b.arenaName} — ${b.date} · ${b.slot} · ${formatINR(b.amount)} [${b.status.toUpperCase()}]`
+    )
+
     return buildResponse({
       query,
-      reply: `${user.name}, here are your ${rows.length} booking(s): ${items}.`,
+      summary: {
+        title: `${user.name} — ${rows.length} Total Booking${rows.length === 1 ? '' : 's'}`,
+        subtitle: `${confirmedCount} Confirmed · ${pendingCount} Pending · ${cancelledCount} Cancelled`,
+      },
+      items,
+      reply: `${user.name} — ${rows.length} Total Bookings (${confirmedCount} Confirmed · ${pendingCount} Pending · ${cancelledCount} Cancelled):\n${lines.join('\n')}`,
     })
   }
 
