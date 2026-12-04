@@ -19,6 +19,9 @@ const app = express()
 const PORT = Number(process.env.PORT) || 8000
 const MONGODB_URI = process.env.MONGODB_URI
 
+const OPENING_HOUR = 6 // 06:00 AM
+const CLOSING_HOUR = 22 // 10:00 PM
+
 app.use(
   cors({
     origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -26,6 +29,32 @@ app.use(
   })
 )
 app.use(express.json())
+
+function formatHourLabel(hour24) {
+  const period = hour24 >= 12 ? 'PM' : 'AM'
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12
+  return `${String(hour12).padStart(2, '0')}:00 ${period}`
+}
+
+function parseStartHour(rawSlot) {
+  const str = String(rawSlot || '').trim()
+  const firstPart = str.split('-')[0].trim()
+  const match = /^(\d{1,2}):00\s*(AM|PM)$/i.exec(firstPart)
+  if (!match) return null
+  let hour = Number(match[1])
+  const meridiem = match[2].toUpperCase()
+  if (hour < 1 || hour > 12) return null
+  if (meridiem === 'AM') {
+    if (hour === 12) hour = 0
+  } else if (hour !== 12) {
+    hour += 12
+  }
+  return hour
+}
+
+function buildHourlySlotRange(hour24) {
+  return `${formatHourLabel(hour24)} - ${formatHourLabel(hour24 + 1)}`
+}
 
 function getInitials(name = '') {
   const parts = name.trim().split(/\s+/).filter(Boolean)
@@ -59,6 +88,18 @@ function serializeArena(doc) {
 }
 
 function serializeBooking(doc, userName = '') {
+  let slots = Array.isArray(doc.slots) ? doc.slots.filter(Boolean) : []
+  if (slots.length === 0 && doc.slot) {
+    const parsedHour = parseStartHour(doc.slot)
+    if (parsedHour !== null) {
+      const dur = Math.max(1, Number(doc.durationHours || 1))
+      slots = Array.from({ length: dur }, (_, idx) =>
+        buildHourlySlotRange(parsedHour + idx)
+      )
+    } else {
+      slots = [doc.slot]
+    }
+  }
   return {
     id: doc.id,
     _id: doc._id ? String(doc._id) : undefined,
@@ -68,6 +109,8 @@ function serializeBooking(doc, userName = '') {
     arena_name: doc.arena_name,
     date: doc.date,
     slot: doc.slot,
+    slots,
+    durationHours: Number(doc.durationHours || slots.length || 1),
     equipment: Array.isArray(doc.equipment) ? doc.equipment : [],
     amount: doc.amount,
     status: String(doc.status || 'pending').toLowerCase(),
@@ -217,24 +260,62 @@ app.get('/api/bookings', async (req, res) => {
   }
 })
 
-// POST /api/bookings (creates booking in 'pending' state awaiting admin approval)
+// POST /api/bookings (supports continuous 1h-4h multi-slot booking in 'pending' state)
 app.post('/api/bookings', async (req, res) => {
   try {
     const userId = Number(req.body?.user_id ?? req.body?.userId)
     const arenaId = Number(req.body?.arena_id ?? req.body?.arenaId)
     const date = String(req.body?.date || '').trim()
-    const slot = String(req.body?.slot || '').trim()
-    const equipment = Array.isArray(req.body?.equipment) ? req.body.equipment : []
+    const rawStartSlot = String(
+      req.body?.startSlot ?? req.body?.slot ?? ''
+    ).trim()
+    const durationHours = Number(req.body?.durationHours ?? 1)
+    const requestedEquipment = Array.isArray(req.body?.equipment)
+      ? req.body.equipment
+      : []
 
-    if (!userId || !arenaId || !date || !slot) {
-      return res
-        .status(400)
-        .json({ detail: 'user_id, arena_id, date, and slot are required.' })
+    if (!userId || !arenaId || !date || !rawStartSlot) {
+      return res.status(400).json({
+        detail: 'userId, arenaId, date, and startSlot are required.',
+      })
     }
 
-    const [user, arena] = await Promise.all([
+    if (
+      !Number.isInteger(durationHours) ||
+      durationHours < 1 ||
+      durationHours > 4
+    ) {
+      return res.status(400).json({
+        detail: 'durationHours must be an integer between 1 and 4.',
+      })
+    }
+
+    const startHour = parseStartHour(rawStartSlot)
+    if (
+      startHour === null ||
+      startHour < OPENING_HOUR ||
+      startHour + durationHours > CLOSING_HOUR
+    ) {
+      return res.status(400).json({
+        detail:
+          'Selected start time and duration must fall within operating hours (06:00 AM - 10:00 PM).',
+      })
+    }
+
+    const requestedSlots = Array.from({ length: durationHours }, (_, idx) =>
+      buildHourlySlotRange(startHour + idx)
+    )
+    const legacyStartLabels = Array.from({ length: durationHours }, (_, idx) =>
+      formatHourLabel(startHour + idx)
+    )
+    const displaySlotRange = `${formatHourLabel(startHour)} - ${formatHourLabel(
+      startHour + durationHours
+    )}`
+
+    const [user, arena, dbEquipment] = await Promise.all([
       User.findOne({ id: userId }).lean(),
       Arena.findOne({ id: arenaId }).lean(),
+      Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).lean(),
     ])
 
     if (!user) {
@@ -244,34 +325,48 @@ app.post('/api/bookings', async (req, res) => {
       return res.status(404).json({ detail: 'Arena not found.' })
     }
 
+    // Check overlap against both multi-slot arrays and legacy single-slot records
     const conflict = await Booking.findOne({
       arena_id: arenaId,
       date,
-      slot,
       status: { $regex: /^(pending|confirmed)$/i },
+      $or: [
+        { slots: { $in: requestedSlots } },
+        { slot: { $in: [...requestedSlots, ...legacyStartLabels] } },
+      ],
     }).lean()
 
     if (conflict) {
       return res.status(409).json({
-        detail: 'This time slot is already booked or awaiting admin approval',
+        detail:
+          'One or more hours in your selected duration are already booked or pending approval',
       })
     }
 
-    const isPeak = slot === '07:00 PM' || slot === '09:00 PM'
-    const basePrice = isPeak ? arena.peak_rate : arena.base_rate
-    const equipmentTotal = equipment.reduce(
-      (sum, item) => sum + Math.max(0, Number(item?.price) || 0),
-      0
+    // Authoritative pricing from live MongoDB Arena and Equipment documents
+    const equipById = new Map(dbEquipment.map((e) => [e.id, e]))
+    const equipByName = new Map(
+      dbEquipment.map((e) => [e.name.toLowerCase(), e])
     )
-    const authoritativeAmount = basePrice + equipmentTotal
-    const requestedAmount = Number(req.body?.amount)
-    const amount =
-      req.body?.amount !== undefined &&
-      req.body?.amount !== null &&
-      Number.isFinite(requestedAmount) &&
-      requestedAmount >= basePrice
-        ? requestedAmount
-        : authoritativeAmount
+    const verifiedEquipment = []
+    let equipmentTotal = 0
+    for (const item of requestedEquipment) {
+      const matched =
+        (item?.id !== undefined && equipById.get(Number(item.id))) ||
+        (item?.name && equipByName.get(String(item.name).toLowerCase()))
+      if (matched) {
+        verifiedEquipment.push({
+          id: matched.id,
+          name: matched.name,
+          price: matched.price,
+        })
+        equipmentTotal += Number(matched.price)
+      }
+    }
+
+    const isPeakStart = startHour >= 19
+    const hourlyRate = isPeakStart ? arena.peak_rate : arena.base_rate
+    const totalAmount = hourlyRate * durationHours + equipmentTotal
 
     const nextId = await getNextSequentialId(Booking)
     const created = await Booking.create({
@@ -280,9 +375,11 @@ app.post('/api/bookings', async (req, res) => {
       arena_id: arenaId,
       arena_name: arena.name,
       date,
-      slot,
-      equipment,
-      amount,
+      slot: displaySlotRange,
+      slots: requestedSlots,
+      durationHours,
+      equipment: verifiedEquipment,
+      amount: totalAmount,
       status: 'pending',
     })
 
@@ -290,7 +387,8 @@ app.post('/api/bookings', async (req, res) => {
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({
-        detail: 'This time slot is already booked or awaiting admin approval',
+        detail:
+          'One or more hours in your selected duration are already booked or pending approval',
       })
     }
     return res.status(500).json({ detail: 'Failed to create booking.' })

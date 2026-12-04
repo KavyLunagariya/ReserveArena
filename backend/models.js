@@ -44,6 +44,8 @@ const bookingSchema = new mongoose.Schema(
     arena_name: { type: String, required: true },
     date: { type: String, required: true },
     slot: { type: String, required: true },
+    slots: { type: [String], default: [] },
+    durationHours: { type: Number, default: 1 },
     equipment: {
       type: [
         new mongoose.Schema(
@@ -74,10 +76,10 @@ bookingSchema.pre('validate', function normalizeStatus() {
   }
 })
 
-// Only prevent duplicate active (pending or confirmed) bookings on the same slot;
-// cancelled bookings automatically free the slot for re-booking.
+// Multikey partial unique index preventing any individual hourly slot overlap
+// across active (pending or confirmed) bookings on the same arena and date.
 bookingSchema.index(
-  { arena_id: 1, date: 1, slot: 1 },
+  { arena_id: 1, date: 1, slots: 1 },
   {
     unique: true,
     partialFilterExpression: { status: { $in: ['pending', 'confirmed'] } },
@@ -117,9 +119,7 @@ export async function ensureBookingIndexes() {
   try {
     const indexes = await Booking.collection.indexes()
     const legacyIdx = indexes.find(
-      (idx) =>
-        idx.name === 'arena_id_1_date_1_slot_1' &&
-        !idx.partialFilterExpression
+      (idx) => idx.name === 'arena_id_1_date_1_slot_1'
     )
     if (legacyIdx) {
       await Booking.collection.dropIndex('arena_id_1_date_1_slot_1')
@@ -201,5 +201,4 @@ export async function seedDatabase() {
       { id: 4, name: 'Team Bibs', price: 100 },
     ])
   }
-  // Note: Do NOT seed fake bookings or fake expenses so all financial metrics reflect real transactions only.
 }
