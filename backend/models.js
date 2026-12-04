@@ -138,26 +138,36 @@ export async function ensureBookingIndexes() {
 export async function seedDatabase() {
   await ensureBookingIndexes()
 
-  // 1. Seed essential system users only if empty (Owner Admin + demo player login)
-  if ((await User.countDocuments()) === 0) {
-    await User.insertMany([
-      {
-        id: 1,
-        name: 'Kavy',
-        email: 'kavy@reservearena.com',
-        password: 'user123',
-        phone: '+91 98765 43210',
-        role: 'user',
-      },
-      {
-        id: 999,
-        name: 'Arena Owner',
-        email: ADMIN_EMAIL,
-        password: 'admin123',
-        phone: '+91 98000 00001',
-        role: 'admin',
-      },
-    ])
+  // 1. Ensure both Demo Player (kavy@reservearena.com) and Owner Admin (admin@reservearena.com) exist
+  const [hasDemoPlayer, hasAdminUser] = await Promise.all([
+    User.findOne({ email: 'kavy@reservearena.com' }).select('_id').lean(),
+    User.findOne({ email: ADMIN_EMAIL }).select('_id').lean(),
+  ])
+
+  if (!hasDemoPlayer) {
+    const id1Taken = await User.findOne({ id: 1 }).select('_id').lean()
+    const playerId = id1Taken ? await getNextPlayerId() : 1
+    await User.create({
+      id: playerId,
+      name: 'Kavy',
+      email: 'kavy@reservearena.com',
+      password: 'user123',
+      phone: '+91 98765 43210',
+      role: 'user',
+    })
+  }
+
+  if (!hasAdminUser) {
+    const id999Taken = await User.findOne({ id: 999 }).select('_id').lean()
+    const adminId = id999Taken ? (await getNextSequentialId(User)) : 999
+    await User.create({
+      id: adminId,
+      name: 'Arena Owner',
+      email: ADMIN_EMAIL,
+      password: 'admin123',
+      phone: '+91 98000 00001',
+      role: 'admin',
+    })
   }
 
   // 2. Seed Arenas (3 core facilities)
