@@ -58,17 +58,19 @@ function serializeArena(doc) {
   }
 }
 
-function serializeBooking(doc) {
+function serializeBooking(doc, userName = '') {
   return {
     id: doc.id,
+    _id: doc._id ? String(doc._id) : undefined,
     user_id: doc.user_id,
+    userName: userName || doc.userName || '',
     arena_id: doc.arena_id,
     arena_name: doc.arena_name,
     date: doc.date,
     slot: doc.slot,
     equipment: Array.isArray(doc.equipment) ? doc.equipment : [],
     amount: doc.amount,
-    status: doc.status,
+    status: String(doc.status || 'pending').toLowerCase(),
   }
 }
 
@@ -86,7 +88,7 @@ async function verifyAdminHeader(req, res) {
     .lean()
   if (!user || user.role !== 'admin') {
     res.status(403).json({
-      detail: 'Access Denied: Only the Owner Admin can access operational expenses.',
+      detail: 'Access Denied: Only the Owner Admin can perform this action.',
     })
     return null
   }
@@ -204,14 +206,18 @@ app.get('/api/bookings', async (req, res) => {
   try {
     const userIdParam = req.query.user_id
     const filter = userIdParam !== undefined ? { user_id: Number(userIdParam) } : {}
-    const rows = await Booking.find(filter).sort({ id: -1 }).lean()
-    return res.json(rows.map(serializeBooking))
+    const [rows, users] = await Promise.all([
+      Booking.find(filter).sort({ id: -1 }).lean(),
+      User.find({}, { _id: 0, id: 1, name: 1 }).lean(),
+    ])
+    const nameByUserId = new Map(users.map((u) => [u.id, u.name]))
+    return res.json(rows.map((b) => serializeBooking(b, nameByUserId.get(b.user_id) || '')))
   } catch {
     return res.status(500).json({ detail: 'Failed to load bookings.' })
   }
 })
 
-// POST /api/bookings
+// POST /api/bookings (creates booking in 'pending' state awaiting admin approval)
 app.post('/api/bookings', async (req, res) => {
   try {
     const userId = Number(req.body?.user_id ?? req.body?.userId)
@@ -242,12 +248,12 @@ app.post('/api/bookings', async (req, res) => {
       arena_id: arenaId,
       date,
       slot,
-      status: { $regex: /^confirmed$/i },
+      status: { $regex: /^(pending|confirmed)$/i },
     }).lean()
 
     if (conflict) {
       return res.status(409).json({
-        detail: 'This time slot is already reserved',
+        detail: 'This time slot is already booked or awaiting admin approval',
       })
     }
 
@@ -277,17 +283,123 @@ app.post('/api/bookings', async (req, res) => {
       slot,
       equipment,
       amount,
-      status: 'Confirmed',
+      status: 'pending',
     })
 
-    return res.status(201).json(serializeBooking(created))
+    return res.status(201).json(serializeBooking(created, user.name))
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({
-        detail: 'This time slot is already reserved',
+        detail: 'This time slot is already booked or awaiting admin approval',
       })
     }
     return res.status(500).json({ detail: 'Failed to create booking.' })
+  }
+})
+
+// PATCH /api/admin/bookings/:id/status (Owner Admin confirms or cancels a booking)
+app.patch('/api/admin/bookings/:id/status', async (req, res) => {
+  try {
+    const admin = await verifyAdminHeader(req, res)
+    if (!admin) return
+
+    const idParam = String(req.params.id || '').trim()
+    const nextStatus = String(req.body?.status || '')
+      .trim()
+      .toLowerCase()
+
+    if (!['confirmed', 'cancelled'].includes(nextStatus)) {
+      return res.status(400).json({
+        detail: "Status must be either 'confirmed' or 'cancelled'.",
+      })
+    }
+
+    let updated = null
+    if (/^[0-9a-fA-F]{24}$/.test(idParam) && mongoose.isValidObjectId(idParam)) {
+      updated = await Booking.findByIdAndUpdate(
+        idParam,
+        { status: nextStatus },
+        { new: true }
+      ).lean()
+    } else if (!Number.isNaN(Number(idParam))) {
+      updated = await Booking.findOneAndUpdate(
+        { id: Number(idParam) },
+        { status: nextStatus },
+        { new: true }
+      ).lean()
+    }
+
+    if (!updated) {
+      return res.status(404).json({ detail: 'Booking not found.' })
+    }
+
+    const bookingUser = await User.findOne({ id: updated.user_id })
+      .select('name')
+      .lean()
+
+    return res.json(serializeBooking(updated, bookingUser?.name || ''))
+  } catch {
+    return res.status(500).json({ detail: 'Failed to update booking status.' })
+  }
+})
+
+// GET /api/admin/stats (Live revenue from confirmed bookings only + pending/expenses/profit)
+app.get('/api/admin/stats', async (req, res) => {
+  try {
+    const admin = await verifyAdminHeader(req, res)
+    if (!admin) return
+
+    const [bookingAgg, expenseAgg] = await Promise.all([
+      Booking.aggregate([
+        {
+          $group: {
+            _id: { $toLower: '$status' },
+            count: { $sum: 1 },
+            amount: { $sum: '$amount' },
+          },
+        },
+      ]),
+      Expense.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalExpenses: { $sum: '$amount' },
+            expenseCount: { $sum: 1 },
+          },
+        },
+      ]),
+    ])
+
+    let grossRevenue = 0
+    let confirmedCount = 0
+    let pendingCount = 0
+    let cancelledCount = 0
+
+    for (const row of bookingAgg) {
+      if (row._id === 'confirmed') {
+        grossRevenue = Number(row.amount || 0)
+        confirmedCount = Number(row.count || 0)
+      } else if (row._id === 'pending') {
+        pendingCount = Number(row.count || 0)
+      } else if (row._id === 'cancelled') {
+        cancelledCount = Number(row.count || 0)
+      }
+    }
+
+    const totalExpenses = Number(expenseAgg[0]?.totalExpenses || 0)
+    const expenseCount = Number(expenseAgg[0]?.expenseCount || 0)
+
+    return res.json({
+      grossRevenue,
+      confirmedCount,
+      pendingCount,
+      cancelledCount,
+      totalExpenses,
+      expenseCount,
+      netProfit: grossRevenue - totalExpenses,
+    })
+  } catch {
+    return res.status(500).json({ detail: 'Failed to compute admin statistics.' })
   }
 })
 
@@ -345,7 +457,7 @@ app.post('/api/admin/expenses', async (req, res) => {
 app.post('/api/chat', async (req, res) => {
   try {
     const message = String(req.body?.message || '').trim()
-    const userId = req.body?.user_id ?? req.headers['user-id']
+    const userId = req.body?.user_id ?? req.body?.userId ?? req.headers['user-id']
 
     if (!message) {
       return res.status(400).json({ detail: 'Message is required.' })
@@ -368,7 +480,7 @@ async function startServer() {
   }
 
   try {
-    await mongoose.connect(MONGODB_URI)
+    await mongoose.connect(MONGODB_URI, { w: 'majority' })
     console.log('Connected to MongoDB Atlas successfully')
     await seedDatabase()
     app.listen(PORT, () => {

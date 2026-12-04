@@ -58,13 +58,31 @@ const bookingSchema = new mongoose.Schema(
       default: [],
     },
     amount: { type: Number, required: true },
-    status: { type: String, default: 'Confirmed' },
+    status: {
+      type: String,
+      enum: ['pending', 'confirmed', 'cancelled'],
+      default: 'pending',
+      trim: true,
+    },
   },
   { timestamps: true }
 )
 
-// Prevent double-booking of the same arena, date, and slot
-bookingSchema.index({ arena_id: 1, date: 1, slot: 1 }, { unique: true })
+bookingSchema.pre('validate', function normalizeStatus() {
+  if (this.status) {
+    this.status = String(this.status).trim().toLowerCase()
+  }
+})
+
+// Only prevent duplicate active (pending or confirmed) bookings on the same slot;
+// cancelled bookings automatically free the slot for re-booking.
+bookingSchema.index(
+  { arena_id: 1, date: 1, slot: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: { $in: ['pending', 'confirmed'] } },
+  }
+)
 
 const expenseSchema = new mongoose.Schema(
   {
@@ -95,21 +113,33 @@ export async function getNextSequentialId(Model) {
   return (last?.id || 0) + 1
 }
 
+export async function ensureBookingIndexes() {
+  try {
+    const indexes = await Booking.collection.indexes()
+    const legacyIdx = indexes.find(
+      (idx) =>
+        idx.name === 'arena_id_1_date_1_slot_1' &&
+        !idx.partialFilterExpression
+    )
+    if (legacyIdx) {
+      await Booking.collection.dropIndex('arena_id_1_date_1_slot_1')
+    }
+    await Booking.syncIndexes()
+  } catch {
+    // Collection may not exist yet; createIndexes will run on first insert
+  }
+}
+
 export async function seedDatabase() {
-  // 1. Seed Users (1 single Owner Admin id=999 + 2 sample players)
+  await ensureBookingIndexes()
+
+  // 1. Seed essential system users only if empty (Owner Admin + demo player login)
   if ((await User.countDocuments()) === 0) {
     await User.insertMany([
       {
         id: 1,
         name: 'Kavy',
         email: 'kavy@reservearena.com',
-        password: 'user123',
-        role: 'user',
-      },
-      {
-        id: 2,
-        name: 'Rohan Mehta',
-        email: 'rohan@reservearena.com',
         password: 'user123',
         role: 'user',
       },
@@ -123,7 +153,7 @@ export async function seedDatabase() {
     ])
   }
 
-  // 2. Seed Arenas
+  // 2. Seed Arenas (3 core facilities)
   if ((await Arena.countDocuments()) === 0) {
     await Arena.insertMany([
       {
@@ -162,7 +192,7 @@ export async function seedDatabase() {
     ])
   }
 
-  // 3. Seed Equipment
+  // 3. Seed Equipment (4 rental items)
   if ((await Equipment.countDocuments()) === 0) {
     await Equipment.insertMany([
       { id: 1, name: 'Pro Match Football', price: 150 },
@@ -171,55 +201,5 @@ export async function seedDatabase() {
       { id: 4, name: 'Team Bibs', price: 100 },
     ])
   }
-
-  // 4. Seed 3 Confirmed Bookings
-  if ((await Booking.countDocuments()) === 0) {
-    await Booking.insertMany([
-      {
-        id: 1,
-        user_id: 1,
-        arena_id: 1,
-        arena_name: 'Green Football Turf',
-        date: '2026-12-07',
-        slot: '07:00 PM',
-        equipment: [
-          { id: 1, name: 'Pro Match Football', price: 150 },
-          { id: 4, name: 'Team Bibs', price: 100 },
-        ],
-        amount: 2050,
-        status: 'Confirmed',
-      },
-      {
-        id: 2,
-        user_id: 1,
-        arena_id: 2,
-        arena_name: 'Bright Blue Pickleball Court',
-        date: '2026-12-09',
-        slot: '08:00 AM',
-        equipment: [{ id: 2, name: 'Pickleball Paddle Set', price: 200 }],
-        amount: 800,
-        status: 'Confirmed',
-      },
-      {
-        id: 3,
-        user_id: 2,
-        arena_id: 3,
-        arena_name: 'Indoor Box Cricket Net',
-        date: '2026-12-08',
-        slot: '07:00 PM',
-        equipment: [{ id: 3, name: 'Cricket Kit & Stumps', price: 300 }],
-        amount: 2400,
-        status: 'Confirmed',
-      },
-    ])
-  }
-
-  // 5. Seed 3 Operational Expenses
-  if ((await Expense.countDocuments()) === 0) {
-    await Expense.insertMany([
-      { id: 1, category: 'Floodlight Electricity', amount: 4500, date: '2026-12-01' },
-      { id: 2, category: 'Synthetic Turf Maintenance', amount: 3200, date: '2026-12-02' },
-      { id: 3, category: 'Ground Staff Wages', amount: 6000, date: '2026-12-03' },
-    ])
-  }
+  // Note: Do NOT seed fake bookings or fake expenses so all financial metrics reflect real transactions only.
 }
