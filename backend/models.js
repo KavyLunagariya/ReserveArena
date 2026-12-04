@@ -8,6 +8,7 @@ const userSchema = new mongoose.Schema(
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     password: { type: String, required: true },
+    phone: { type: String, default: '', trim: true },
     role: { type: String, enum: ['user', 'admin'], default: 'user', required: true },
   },
   { timestamps: true }
@@ -40,6 +41,7 @@ const bookingSchema = new mongoose.Schema(
   {
     id: { type: Number, required: true, unique: true, index: true },
     user_id: { type: Number, required: true, index: true },
+    userPhone: { type: String, default: '', trim: true },
     arena_id: { type: Number, required: true, index: true },
     arena_name: { type: String, required: true },
     date: { type: String, required: true },
@@ -47,6 +49,8 @@ const bookingSchema = new mongoose.Schema(
     slots: { type: [String], default: [] },
     durationHours: { type: Number, default: 1 },
     batchId: { type: String, default: null, index: true },
+    paymentMethod: { type: String, default: 'UPI', trim: true },
+    paymentRef: { type: String, default: '', trim: true },
     equipment: {
       type: [
         new mongoose.Schema(
@@ -142,6 +146,7 @@ export async function seedDatabase() {
         name: 'Kavy',
         email: 'kavy@reservearena.com',
         password: 'user123',
+        phone: '+91 98765 43210',
         role: 'user',
       },
       {
@@ -149,6 +154,7 @@ export async function seedDatabase() {
         name: 'Arena Owner',
         email: ADMIN_EMAIL,
         password: 'admin123',
+        phone: '+91 98000 00001',
         role: 'admin',
       },
     ])
