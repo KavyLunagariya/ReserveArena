@@ -1,7 +1,7 @@
 import { Arena, Booking, Equipment, Expense, User } from './models.js'
 
 const BLOCKED_KEYWORDS_REGEX =
-  /\b(revenue|profit|profits|net|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|admin|admins|ledger|financial|financials)\b/i
+  /\b(revenue|profit|profits|net|gross|expense|expenses|cost|costs|income|earning|earnings|salary|salaries|margin|margins|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|all\s+reservations|other\s+bookings|everyone(?:'s)?\s+bookings|every\s+booking|who\s+booked|customer\s+list|rohan|admin|admins|ledger|financial|financials)\b/i
 
 const NO_DB_MATCH_REPLY =
   'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
@@ -82,15 +82,19 @@ async function handleAdminQuery(q) {
     const totalExpenses = Number(expRows[0]?.totalExpenses || 0)
     const expenseCount = Number(expRows[0]?.count || 0)
     const netProfit = grossRevenue - totalExpenses
+    const formattedProfit =
+      netProfit < 0
+        ? `-₹${Math.abs(netProfit).toLocaleString('en-IN')}`
+        : `₹${netProfit.toLocaleString('en-IN')}`
 
     return buildResponse({
       query,
-      reply: `Live financial summary: Gross revenue is ₹${grossRevenue.toLocaleString('en-IN')} (${bookingCount} confirmed booking(s)), total expenses are ₹${totalExpenses.toLocaleString('en-IN')} (${expenseCount} record(s)), and net profit is ₹${netProfit.toLocaleString('en-IN')}.`,
+      reply: `Live financial summary: Gross revenue is ₹${grossRevenue.toLocaleString('en-IN')} (${bookingCount} confirmed booking(s)), total expenses are ₹${totalExpenses.toLocaleString('en-IN')} (${expenseCount} record(s)), and net profit is ${formattedProfit}.`,
     })
   }
 
   // 3. Gross Revenue & Earnings
-  if (/\b(revenue|earning|earnings|income)\b/.test(q)) {
+  if (/\b(revenue|earning|earnings|income|gross)\b/.test(q)) {
     const query =
       "Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: null, grossRevenue: { $sum: '$amount' }, totalBookings: { $sum: 1 } } }])"
     const rows = await Booking.aggregate([
@@ -120,7 +124,7 @@ async function handleAdminQuery(q) {
   }
 
   // 4. Expenses by category & total
-  if (/\b(expense|expenses|cost|costs|maintenance|wages|electricity|spend)\b/.test(q)) {
+  if (/\b(expense|expenses|cost|costs|maintenance|wages|electricity|spend|category)\b/.test(q)) {
     const query =
       'Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 }).sort({ date: -1 }); Expense.aggregate([{ $group: { _id: "$category", total: { $sum: "$amount" } } }])'
     const [rows, categoryAgg] = await Promise.all([
