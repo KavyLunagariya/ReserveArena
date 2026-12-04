@@ -88,7 +88,13 @@ function serializeArena(doc) {
   }
 }
 
-function serializeBooking(doc, userName = '', userPhone = '', redactPrivate = false) {
+function serializeBooking(
+  doc,
+  userName = '',
+  userPhone = '',
+  userEmail = '',
+  redactPrivate = false
+) {
   let slots = Array.isArray(doc.slots) ? doc.slots.filter(Boolean) : []
   if (slots.length === 0 && doc.slot) {
     const parsedHour = parseStartHour(doc.slot)
@@ -107,6 +113,7 @@ function serializeBooking(doc, userName = '', userPhone = '', redactPrivate = fa
     user_id: doc.user_id,
     userName: redactPrivate ? '' : userName || doc.userName || '',
     userPhone: redactPrivate ? '' : doc.userPhone || userPhone || '',
+    userEmail: redactPrivate ? '' : userEmail || doc.userEmail || '',
     arena_id: doc.arena_id,
     arena_name: doc.arena_name,
     date: doc.date,
@@ -118,6 +125,7 @@ function serializeBooking(doc, userName = '', userPhone = '', redactPrivate = fa
     paymentRef: redactPrivate ? '' : doc.paymentRef || '',
     equipment: redactPrivate ? [] : Array.isArray(doc.equipment) ? doc.equipment : [],
     amount: redactPrivate ? 0 : doc.amount,
+    totalAmount: redactPrivate ? 0 : doc.amount,
     status: String(doc.status || 'pending').toLowerCase(),
   }
 }
@@ -264,7 +272,7 @@ app.get('/api/bookings', async (req, res) => {
 
     const [rows, users] = await Promise.all([
       Booking.find(filter).sort({ id: -1 }).lean(),
-      User.find({}, { _id: 0, id: 1, name: 1, phone: 1 }).lean(),
+      User.find({}, { _id: 0, id: 1, name: 1, phone: 1, email: 1 }).lean(),
     ])
     const userById = new Map(users.map((u) => [u.id, u]))
     return res.json(
@@ -275,6 +283,7 @@ app.get('/api/bookings', async (req, res) => {
           b,
           owner?.name || '',
           owner?.phone || '',
+          owner?.email || '',
           !canViewDetails
         )
       })
@@ -396,7 +405,7 @@ app.post('/api/bookings', async (req, res) => {
     const paymentMethod = String(req.body?.paymentMethod || 'UPI').trim()
     const paymentRef = String(req.body?.paymentRef || `PAY-${Date.now()}`).trim()
 
-    if (userPhone && !user.phone) {
+    if (userPhone && userPhone !== user.phone) {
       await User.updateOne({ id: user.id }, { phone: userPhone }).catch(() => {})
     }
 
@@ -418,7 +427,9 @@ app.post('/api/bookings', async (req, res) => {
       status: 'pending',
     })
 
-    return res.status(201).json(serializeBooking(created, user.name, userPhone))
+    return res
+      .status(201)
+      .json(serializeBooking(created, user.name, userPhone, user.email || ''))
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({
@@ -576,7 +587,7 @@ app.post('/api/bookings/batch', async (req, res) => {
     const paymentMethod = String(req.body?.paymentMethod || 'UPI').trim()
     const paymentRef = String(req.body?.paymentRef || `PAY-${Date.now()}`).trim()
 
-    if (userPhone && !user.phone) {
+    if (userPhone && userPhone !== user.phone) {
       await User.updateOne({ id: user.id }, { phone: userPhone }).catch(() => {})
     }
 
@@ -611,7 +622,9 @@ app.post('/api/bookings/batch', async (req, res) => {
       paymentMethod,
       paymentRef,
       totalAmount,
-      bookings: createdDocs.map((doc) => serializeBooking(doc, user.name, userPhone)),
+      bookings: createdDocs.map((doc) =>
+        serializeBooking(doc, user.name, userPhone, user.email || '')
+      ),
     })
   } catch (err) {
     await Booking.deleteMany({ batchId }).catch(() => {})
@@ -652,7 +665,7 @@ app.patch('/api/admin/bookings/batch/:batchId/status', async (req, res) => {
 
     const [updatedDocs, users] = await Promise.all([
       Booking.find({ batchId }).sort({ id: 1 }).lean(),
-      User.find({}, { _id: 0, id: 1, name: 1, phone: 1 }).lean(),
+      User.find({}, { _id: 0, id: 1, name: 1, phone: 1, email: 1 }).lean(),
     ])
     const userById = new Map(users.map((u) => [u.id, u]))
 
@@ -662,7 +675,12 @@ app.patch('/api/admin/bookings/batch/:batchId/status', async (req, res) => {
       updatedCount: updatedDocs.length,
       bookings: updatedDocs.map((doc) => {
         const owner = userById.get(doc.user_id)
-        return serializeBooking(doc, owner?.name || '', owner?.phone || '')
+        return serializeBooking(
+          doc,
+          owner?.name || '',
+          owner?.phone || '',
+          owner?.email || ''
+        )
       }),
     })
   } catch {
@@ -707,11 +725,16 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
     }
 
     const bookingUser = await User.findOne({ id: updated.user_id })
-      .select('name phone')
+      .select('name phone email')
       .lean()
 
     return res.json(
-      serializeBooking(updated, bookingUser?.name || '', bookingUser?.phone || '')
+      serializeBooking(
+        updated,
+        bookingUser?.name || '',
+        bookingUser?.phone || '',
+        bookingUser?.email || ''
+      )
     )
   } catch {
     return res.status(500).json({ detail: 'Failed to update booking status.' })
