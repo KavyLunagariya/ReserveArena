@@ -1,204 +1,235 @@
-import { GoogleGenAI } from '@google/genai'
 import { Arena, Booking, Equipment, Expense, User } from './models.js'
 
 const BLOCKED_KEYWORDS_REGEX =
-  /\b(revenue|profit|profits|expense|expenses|earnings|income|salary|salaries|all\s+users|passwords?|other\s+bookings|who\s+booked|other\s+users|other\s+players|financials?|ledger)\b/i
+  /\b(revenue|profit|profits|net|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|admin|admins|ledger|financial|financials)\b/i
 
-async function formatWithGeminiIfConfigured(message, queryString, rows, userName) {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim()
-  if (!apiKey || apiKey === 'your_api_key_here') return null
+const NO_DB_MATCH_REPLY =
+  'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
 
-  try {
-    const ai = new GoogleGenAI({ apiKey })
-    const prompt = [
-      "You are ReserveArena's concise sports club assistant.",
-      `User name: ${userName}`,
-      `User question: ${message}`,
-      `MongoDB query executed: ${queryString}`,
-      `Database result: ${JSON.stringify(rows)}`,
-      'Write a clear 1-3 sentence answer grounded strictly in the database result. Use ₹ for Indian Rupees.',
-    ].join('\n')
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-    })
-    return response?.text?.trim() || null
-  } catch {
-    return null
+function buildResponse({ reply, query, blocked = false }) {
+  return {
+    reply,
+    query_executed: query,
+    sql_query: query,
+    blocked,
   }
 }
 
-async function runMongoRbacQuery(message, user) {
-  const q = (message || '').toLowerCase()
-
-  if (user.role === 'admin') {
-    if (/\b(by\s+arena|breakdown|per\s+arena)\b/.test(q)) {
-      const queryString =
-        "db.bookings.aggregate([{ $match: { status: 'Confirmed' } }, { $group: { _id: '$arena_name', bookings: { $sum: 1 }, revenue: { $sum: '$amount' } } }, { $sort: { revenue: -1 } }])"
-      const rows = await Booking.aggregate([
-        { $match: { status: 'Confirmed' } },
-        {
-          $group: {
-            _id: '$arena_name',
-            bookings: { $sum: 1 },
-            revenue: { $sum: '$amount' },
-          },
+async function handleAdminQuery(q) {
+  // 1. Revenue breakdown by arena
+  if (/\b(by\s+arena|breakdown|per\s+arena)\b/.test(q)) {
+    const query =
+      "Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: '$arena_name', bookings: { $sum: 1 }, revenue: { $sum: '$amount' } } }, { $sort: { revenue: -1 } }])"
+    const rows = await Booking.aggregate([
+      { $match: { status: { $regex: /^confirmed$/i } } },
+      {
+        $group: {
+          _id: '$arena_name',
+          bookings: { $sum: 1 },
+          revenue: { $sum: '$amount' },
         },
-        { $sort: { revenue: -1 } },
-      ])
-      if (rows.length === 0) {
-        return { sql_query: queryString, data: [], reply: 'No confirmed bookings found yet.' }
-      }
-      const list = rows
-        .map(
-          (r) =>
-            `${r._id}: ₹${Number(r.revenue).toLocaleString('en-IN')} (${r.bookings} booking${r.bookings === 1 ? '' : 's'})`
-        )
-        .join('; ')
-      return {
-        sql_query: queryString,
-        data: rows,
-        reply: `Revenue breakdown by arena: ${list}.`,
-      }
+      },
+      { $sort: { revenue: -1 } },
+    ])
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 confirmed records, so arena revenue is ₹0.',
+      })
     }
 
-    if (/\b(profit|net|margin)\b/.test(q)) {
-      const queryString =
-        "db.bookings.aggregate([{ $match: { status: 'Confirmed' } }, { $group: { _id: null, total_revenue: { $sum: '$amount' } } }]); db.expenses.aggregate([{ $group: { _id: null, total_expenses: { $sum: '$amount' } } }])"
-      const [revRows, expRows] = await Promise.all([
-        Booking.aggregate([
-          { $match: { status: 'Confirmed' } },
-          { $group: { _id: null, total_revenue: { $sum: '$amount' } } },
-        ]),
-        Expense.aggregate([
-          { $group: { _id: null, total_expenses: { $sum: '$amount' } } },
-        ]),
-      ])
-      const totalRevenue = Number(revRows[0]?.total_revenue || 0)
-      const totalExpenses = Number(expRows[0]?.total_expenses || 0)
-      const netProfit = totalRevenue - totalExpenses
-      return {
-        sql_query: queryString,
-        data: { totalRevenue, totalExpenses, netProfit },
-        reply: `Financial summary: Gross revenue is ₹${totalRevenue.toLocaleString('en-IN')}, total operational expenses are ₹${totalExpenses.toLocaleString('en-IN')}, and net profit is ₹${netProfit.toLocaleString('en-IN')}.`,
-      }
-    }
+    const list = rows
+      .map(
+        (r) =>
+          `${r._id}: ₹${Number(r.revenue).toLocaleString('en-IN')} (${r.bookings} booking${r.bookings === 1 ? '' : 's'})`
+      )
+      .join('; ')
+    return buildResponse({
+      query,
+      reply: `Live revenue breakdown by arena: ${list}.`,
+    })
+  }
 
-    if (/\b(revenue|earning|income)\b/.test(q)) {
-      const queryString =
-        "db.bookings.aggregate([{ $match: { status: 'Confirmed' } }, { $group: { _id: null, total_revenue: { $sum: '$amount' }, total_bookings: { $sum: 1 } } }])"
-      const rows = await Booking.aggregate([
-        { $match: { status: 'Confirmed' } },
+  // 2. Net Profit (Revenue - Expenses)
+  if (/\b(profit|net|margin)\b/.test(q)) {
+    const query =
+      "Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: null, grossRevenue: { $sum: '$amount' }, count: { $sum: 1 } } }]); Expense.aggregate([{ $group: { _id: null, totalExpenses: { $sum: '$amount' }, count: { $sum: 1 } } }])"
+    const [revRows, expRows] = await Promise.all([
+      Booking.aggregate([
+        { $match: { status: { $regex: /^confirmed$/i } } },
         {
           $group: {
             _id: null,
-            total_revenue: { $sum: '$amount' },
-            total_bookings: { $sum: 1 },
+            grossRevenue: { $sum: '$amount' },
+            count: { $sum: 1 },
           },
         },
-      ])
-      const totalRevenue = Number(rows[0]?.total_revenue || 0)
-      const totalBookings = Number(rows[0]?.total_bookings || 0)
-      return {
-        sql_query: queryString,
-        data: rows,
-        reply: `Gross confirmed booking revenue is ₹${totalRevenue.toLocaleString('en-IN')} across ${totalBookings} booking(s).`,
-      }
+      ]),
+      Expense.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalExpenses: { $sum: '$amount' },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+    ])
+
+    const grossRevenue = Number(revRows[0]?.grossRevenue || 0)
+    const bookingCount = Number(revRows[0]?.count || 0)
+    const totalExpenses = Number(expRows[0]?.totalExpenses || 0)
+    const expenseCount = Number(expRows[0]?.count || 0)
+    const netProfit = grossRevenue - totalExpenses
+
+    return buildResponse({
+      query,
+      reply: `Live financial summary: Gross revenue is ₹${grossRevenue.toLocaleString('en-IN')} (${bookingCount} confirmed booking(s)), total expenses are ₹${totalExpenses.toLocaleString('en-IN')} (${expenseCount} record(s)), and net profit is ₹${netProfit.toLocaleString('en-IN')}.`,
+    })
+  }
+
+  // 3. Gross Revenue & Earnings
+  if (/\b(revenue|earning|earnings|income)\b/.test(q)) {
+    const query =
+      "Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: null, grossRevenue: { $sum: '$amount' }, totalBookings: { $sum: 1 } } }])"
+    const rows = await Booking.aggregate([
+      { $match: { status: { $regex: /^confirmed$/i } } },
+      {
+        $group: {
+          _id: null,
+          grossRevenue: { $sum: '$amount' },
+          totalBookings: { $sum: 1 },
+        },
+      },
+    ])
+
+    const grossRevenue = Number(rows[0]?.grossRevenue || 0)
+    const totalBookings = Number(rows[0]?.totalBookings || 0)
+    if (totalBookings === 0) {
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 confirmed records (gross revenue: ₹0).',
+      })
     }
 
-    if (/\b(expense|expenses|cost|maintenance|wages|electricity|spend)\b/.test(q)) {
-      const queryString =
-        'db.expenses.find({}, { _id: 0, id: 1, category: 1, amount: 1, date: 1 }).sort({ date: -1 })'
-      const rows = await Expense.find(
-        {},
-        { _id: 0, id: 1, category: 1, amount: 1, date: 1 }
-      )
+    return buildResponse({
+      query,
+      reply: `Live gross confirmed booking revenue is ₹${grossRevenue.toLocaleString('en-IN')} across ${totalBookings} booking(s).`,
+    })
+  }
+
+  // 4. Expenses by category & total
+  if (/\b(expense|expenses|cost|costs|maintenance|wages|electricity|spend)\b/.test(q)) {
+    const query =
+      'Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 }).sort({ date: -1 }); Expense.aggregate([{ $group: { _id: "$category", total: { $sum: "$amount" } } }])'
+    const [rows, categoryAgg] = await Promise.all([
+      Expense.find({}, { _id: 0, category: 1, amount: 1, date: 1 })
         .sort({ date: -1, id: -1 })
-        .lean()
-      if (rows.length === 0) {
-        return {
-          sql_query: queryString,
-          data: [],
-          reply: 'No operational expenses are currently logged.',
-        }
-      }
-      const total = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
-      const breakdown = rows
-        .map((r) => `${r.category} (₹${Number(r.amount).toLocaleString('en-IN')} on ${r.date})`)
-        .join('; ')
-      return {
-        sql_query: queryString,
-        data: rows,
-        reply: `Total operational expenses: ₹${total.toLocaleString('en-IN')}. Breakdown: ${breakdown}.`,
-      }
+        .lean(),
+      Expense.aggregate([
+        { $group: { _id: '$category', total: { $sum: '$amount' } } },
+        { $sort: { total: -1 } },
+      ]),
+    ])
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The expenses collection currently has 0 records.',
+      })
     }
 
-    if (/\b(user|users|player|players|member|members)\b/.test(q)) {
-      const queryString =
-        'db.users.find({}, { _id: 0, id: 1, name: 1, email: 1, role: 1 }).sort({ id: 1 })'
-      const rows = await User.find(
-        {},
-        { _id: 0, id: 1, name: 1, email: 1, role: 1 }
-      )
-        .sort({ id: 1 })
-        .lean()
-      const list = rows.map((r) => `${r.name} (${r.email} — ${r.role})`).join(', ')
-      return {
-        sql_query: queryString,
-        data: rows,
-        reply: `Registered ReserveArena accounts (${rows.length}): ${list}.`,
-      }
+    const grandTotal = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
+    const breakdown = categoryAgg
+      .map((c) => `${c._id}: ₹${Number(c.total).toLocaleString('en-IN')}`)
+      .join('; ')
+    return buildResponse({
+      query,
+      reply: `Total operational expenses: ₹${grandTotal.toLocaleString('en-IN')} across ${rows.length} record(s). By category: ${breakdown}.`,
+    })
+  }
+
+  // 5. Registered Player Count (strictly no emails, passwords, _id, or __v)
+  if (/\b(user|users|player|players|member|members|customer|customers|account|accounts)\b/.test(q)) {
+    const query = "User.countDocuments({ role: 'user' })"
+    const playerCount = await User.countDocuments({ role: 'user' })
+    return buildResponse({
+      query,
+      reply: `There are currently ${playerCount} registered player account(s) in the users collection.`,
+    })
+  }
+
+  // 6. Equipment catalog
+  if (/\b(equipment|gear|rental|rentals|addon|addons|paddle|bib|bibs|kit|ball)\b/.test(q)) {
+    const query = 'Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).sort({ id: 1 })'
+    const rows = await Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 })
+      .sort({ id: 1 })
+      .lean()
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The equipment collection currently has 0 records.',
+      })
     }
 
-    if (/\b(arena|arenas|court|turf|rate|rates|price)\b/.test(q)) {
-      const queryString =
-        'db.arenas.find({}, { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }).sort({ id: 1 })'
-      const rows = await Arena.find(
-        {},
-        { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
-      )
-        .sort({ id: 1 })
-        .lean()
-      const list = rows
-        .map(
-          (r) =>
-            `${r.name} (${r.sport}: ₹${r.base_rate}/hr base, ₹${r.peak_rate}/hr peak)`
-        )
-        .join('; ')
-      return { sql_query: queryString, data: rows, reply: `Active arenas: ${list}.` }
-    }
+    const list = rows.map((r) => `${r.name} (₹${Number(r.price).toLocaleString('en-IN')})`).join(', ')
+    return buildResponse({
+      query,
+      reply: `Live equipment add-ons (${rows.length}): ${list}.`,
+    })
+  }
 
-    if (/\b(equipment|gear|rental|addon)\b/.test(q)) {
-      const queryString =
-        'db.equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).sort({ id: 1 })'
-      const rows = await Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 })
-        .sort({ id: 1 })
-        .lean()
-      const list = rows.map((r) => `${r.name} (₹${r.price})`).join(', ')
-      return {
-        sql_query: queryString,
-        data: rows,
-        reply: `Available equipment add-ons: ${list}.`,
-      }
-    }
-
-    const queryString =
-      'db.bookings.find({}, { _id: 0, id: 1, user_id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })'
-    const rows = await Booking.find(
+  // 7. Arenas & pricing
+  if (/\b(arena|arenas|court|courts|turf|turfs|rate|rates|price|prices|pricing|sport|sports|football|pickleball|cricket)\b/.test(q)) {
+    const query =
+      'Arena.find({}, { _id: 0, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }).sort({ id: 1 })'
+    const rows = await Arena.find(
       {},
-      { _id: 0, id: 1, user_id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
+      { _id: 0, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
+    )
+      .sort({ id: 1 })
+      .lean()
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The arenas collection currently has 0 records.',
+      })
+    }
+
+    const list = rows
+      .map(
+        (r) =>
+          `${r.name} (${r.sport}: ₹${r.base_rate}/hr base, ₹${r.peak_rate}/hr peak, ★${r.rating})`
+      )
+      .join('; ')
+    return buildResponse({
+      query,
+      reply: `Live arenas (${rows.length}): ${list}.`,
+    })
+  }
+
+  // 8. Bookings & slots overview (no user emails, passwords, or _id)
+  if (/\b(booking|bookings|reservation|reservations|slot|slots|booked|schedule)\b/.test(q)) {
+    const query =
+      'Booking.find({ status: /^confirmed$/i }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })'
+    const rows = await Booking.find(
+      { status: { $regex: /^confirmed$/i } },
+      { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
     )
       .sort({ date: 1, slot: 1 })
       .lean()
+
     if (rows.length === 0) {
-      return {
-        sql_query: queryString,
-        data: [],
-        reply: 'There are currently no bookings in the database.',
-      }
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 confirmed records.',
+      })
     }
-    const total = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
+
+    const totalAmount = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
     const preview = rows
       .slice(0, 5)
       .map(
@@ -207,157 +238,201 @@ async function runMongoRbacQuery(message, user) {
       )
       .join('; ')
     const extra = rows.length > 5 ? ` (showing 5 of ${rows.length})` : ''
-    return {
-      sql_query: queryString,
-      data: rows,
-      reply: `Confirmed bookings: ${rows.length} totaling ₹${total.toLocaleString('en-IN')}${extra}: ${preview}.`,
-    }
+    return buildResponse({
+      query,
+      reply: `There are ${rows.length} confirmed booking(s) totaling ₹${totalAmount.toLocaleString('en-IN')}${extra}: ${preview}.`,
+    })
   }
 
-  // Standard Player ('user') scoped queries
-  if (/\b(equipment|gear|paddle|bib|kit|ball|rental)\b/.test(q)) {
-    const queryString =
-      'db.equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).sort({ id: 1 })'
+  return buildResponse({
+    query: 'NO_DB_MATCH',
+    reply: NO_DB_MATCH_REPLY,
+  })
+}
+
+async function handlePlayerQuery(q, user) {
+  const uid = Number(user.id)
+
+  // 1. Equipment add-ons
+  if (/\b(equipment|gear|rental|rentals|addon|addons|paddle|bib|bibs|kit|ball)\b/.test(q)) {
+    const query = 'Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).sort({ id: 1 })'
     const rows = await Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 })
       .sort({ id: 1 })
       .lean()
-    const list = rows.map((r) => `${r.name} (₹${r.price})`).join(', ')
-    return {
-      sql_query: queryString,
-      data: rows,
-      reply: `Optional equipment rentals available: ${list}.`,
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The equipment collection currently has 0 records.',
+      })
     }
+
+    const list = rows.map((r) => `${r.name} (₹${Number(r.price).toLocaleString('en-IN')})`).join(', ')
+    return buildResponse({
+      query,
+      reply: `Optional equipment add-ons (${rows.length}): ${list}.`,
+    })
   }
 
-  if (/\b(arena|arenas|court|turf|rate|rates|price|football|pickleball|cricket)\b/.test(q)) {
-    const queryString =
-      'db.arenas.find({}, { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }).sort({ id: 1 })'
+  // 2. Arenas & rates
+  if (/\b(arena|arenas|court|courts|turf|turfs|rate|rates|price|prices|pricing|sport|sports|football|pickleball|cricket)\b/.test(q)) {
+    const query =
+      'Arena.find({}, { _id: 0, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }).sort({ id: 1 })'
     const rows = await Arena.find(
       {},
-      { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
+      { _id: 0, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
     )
       .sort({ id: 1 })
       .lean()
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The arenas collection currently has 0 records.',
+      })
+    }
+
     const list = rows
       .map(
         (r) =>
           `${r.name} (${r.sport} — ₹${r.base_rate}/hr base, ₹${r.peak_rate}/hr peak, ★${r.rating})`
       )
       .join('; ')
-    return {
-      sql_query: queryString,
-      data: rows,
-      reply: `Here are our sports arenas: ${list}.`,
-    }
+    return buildResponse({
+      query,
+      reply: `Live ReserveArena facilities (${rows.length}): ${list}.`,
+    })
   }
 
-  if (/\b(available|availability|free|open|booked\s+slots?|slots?)\b/.test(q)) {
-    const queryString =
-      "db.bookings.find({ status: 'Confirmed' }, { _id: 0, arena_name: 1, date: 1, slot: 1, status: 1 }).sort({ date: 1, slot: 1 })"
+  // 3. Slot Availability (strictly project arena_name, date, slot only — never user_id or amount)
+  const asksPersonal =
+    /\b(my|mine)\b/.test(q) &&
+    /\b(booking|bookings|reservation|reservations|pass|passes|spend|spent|paid|total)\b/.test(q)
+
+  if (!asksPersonal && /\b(slot|slots|available|availability|free|open|booked)\b/.test(q)) {
+    const query =
+      'Booking.find({ status: /^confirmed$/i }, { arena_name: 1, date: 1, slot: 1, _id: 0 }).sort({ date: 1, slot: 1 })'
     const rows = await Booking.find(
-      { status: 'Confirmed' },
-      { _id: 0, arena_name: 1, date: 1, slot: 1, status: 1 }
+      { status: { $regex: /^confirmed$/i } },
+      { arena_name: 1, date: 1, slot: 1, _id: 0 }
     )
       .sort({ date: 1, slot: 1 })
       .lean()
+
     if (rows.length === 0) {
-      return {
-        sql_query: queryString,
-        data: [],
-        reply: 'All time slots across all three arenas are currently open this week.',
-      }
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 reserved slots, so all schedule slots are open.',
+      })
     }
+
     const list = rows.map((r) => `${r.arena_name} on ${r.date} at ${r.slot}`).join('; ')
-    return {
-      sql_query: queryString,
-      data: rows,
-      reply: `Currently reserved time slots: ${list}. All other slots in the 5-day schedule are open.`,
-    }
+    return buildResponse({
+      query,
+      reply: `Currently reserved time slots (${rows.length}): ${list}. All other weekly schedule slots are open.`,
+    })
   }
 
-  if (/\b(spend|spent|total|paid)\b/.test(q)) {
-    const uid = Number(user.id)
-    const queryString = `db.bookings.aggregate([{ $match: { user_id: ${uid} } }, { $group: { _id: '$user_id', booking_count: { $sum: 1 }, total_spent: { $sum: '$amount' } } }])`
+  // 4. Personal spending summary (strictly scoped to user.id)
+  if (/\b(spend|spent|paid)\b/.test(q)) {
+    const query = `Booking.aggregate([{ $match: { user_id: ${uid} } }, { $group: { _id: null, count: { $sum: 1 }, totalSpent: { $sum: '$amount' } } }])`
     const rows = await Booking.aggregate([
       { $match: { user_id: uid } },
       {
         $group: {
-          _id: '$user_id',
-          booking_count: { $sum: 1 },
-          total_spent: { $sum: '$amount' },
+          _id: null,
+          count: { $sum: 1 },
+          totalSpent: { $sum: '$amount' },
         },
       },
     ])
-    const count = Number(rows[0]?.booking_count || 0)
-    const spent = Number(rows[0]?.total_spent || 0)
-    return {
-      sql_query: queryString,
-      data: rows,
-      reply: `${user.name}, you have ${count} booking(s) totaling ₹${spent.toLocaleString('en-IN')}.`,
+
+    const count = Number(rows[0]?.count || 0)
+    const totalSpent = Number(rows[0]?.totalSpent || 0)
+    if (count === 0) {
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 reservations under your account (total spent: ₹0).',
+      })
     }
+
+    return buildResponse({
+      query,
+      reply: `${user.name}, you have ${count} booking(s) totaling ₹${totalSpent.toLocaleString('en-IN')}.`,
+    })
   }
 
-  const uid = Number(user.id)
-  const queryString = `db.bookings.find({ user_id: ${uid} }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })`
-  const rows = await Booking.find(
-    { user_id: uid },
-    { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
-  )
-    .sort({ date: 1, slot: 1 })
-    .lean()
-  if (rows.length === 0) {
-    return {
-      sql_query: queryString,
-      data: [],
-      reply: `Hi ${user.name}, you don't have any bookings yet. Pick an open slot on the schedule to reserve a court!`,
-    }
-  }
-  const items = rows
-    .map(
-      (r) =>
-        `#${r.id} ${r.arena_name} on ${r.date} at ${r.slot} (₹${Number(r.amount).toLocaleString('en-IN')}, ${r.status})`
+  // 5. Personal bookings (strictly scoped to user.id)
+  if (/\b(booking|bookings|reservation|reservations|pass|passes|schedule)\b/.test(q)) {
+    const query = `Booking.find({ user_id: ${uid} }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ date: 1, slot: 1 })`
+    const rows = await Booking.find(
+      { user_id: uid },
+      { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
     )
-    .join('; ')
-  return {
-    sql_query: queryString,
-    data: rows,
-    reply: `Hi ${user.name}, here are your ${rows.length} booking(s): ${items}.`,
+      .sort({ date: 1, slot: 1 })
+      .lean()
+
+    if (rows.length === 0) {
+      return buildResponse({
+        query,
+        reply: 'The bookings collection currently has 0 reservations under your account.',
+      })
+    }
+
+    const items = rows
+      .map(
+        (r) =>
+          `#${r.id} ${r.arena_name} on ${r.date} at ${r.slot} (₹${Number(r.amount).toLocaleString('en-IN')}, ${r.status})`
+      )
+      .join('; ')
+    return buildResponse({
+      query,
+      reply: `${user.name}, here are your ${rows.length} booking(s): ${items}.`,
+    })
   }
+
+  return buildResponse({
+    query: 'NO_DB_MATCH',
+    reply: NO_DB_MATCH_REPLY,
+  })
 }
 
 export async function handleRbacChat({ message, userId }) {
-  const user = await User.findOne({ id: Number(userId) })
-    .select('id name role')
-    .lean()
+  // 1. Verify caller's true id and role fresh from MongoDB User collection
+  const parsedId = Number(userId)
+  const user = Number.isFinite(parsedId)
+    ? await User.findOne({ id: parsedId }).select('id name role -_id').lean()
+    : null
 
   if (!user) {
-    return {
-      reply: 'Access Denied: User account not found in the database.',
-      sql_query: 'BLOCKED_BY_RBAC_POLICY',
+    return buildResponse({
+      reply: 'Access Denied: User account could not be verified in MongoDB.',
+      query: 'BLOCKED_BY_RBAC_POLICY',
       blocked: true,
-    }
+    })
   }
 
-  if (user.role !== 'admin' && BLOCKED_KEYWORDS_REGEX.test(message || '')) {
-    return {
+  const normalizedMessage = String(message || '').trim()
+  if (!normalizedMessage) {
+    return buildResponse({
+      reply: NO_DB_MATCH_REPLY,
+      query: 'NO_DB_MATCH',
+    })
+  }
+
+  // 2. Strict RBAC Guardrail for non-admin callers
+  if (user.role !== 'admin' && BLOCKED_KEYWORDS_REGEX.test(normalizedMessage)) {
+    return buildResponse({
       reply:
-        'Access Denied: Financial metrics, operational expenses, and global user records are restricted to the Owner Admin.',
-      sql_query: 'BLOCKED_BY_RBAC_POLICY',
+        "Access Denied: Financial metrics, operational expenses, and other players' private booking/account records are strictly restricted to the Owner Admin.",
+      query: 'BLOCKED_BY_RBAC_POLICY',
       blocked: true,
-    }
+    })
   }
 
-  const result = await runMongoRbacQuery(message, user)
-  const geminiReply = await formatWithGeminiIfConfigured(
-    message,
-    result.sql_query,
-    result.data,
-    user.name
-  )
-
-  return {
-    reply: geminiReply || result.reply,
-    sql_query: result.sql_query,
-    blocked: false,
+  const q = normalizedMessage.toLowerCase()
+  if (user.role === 'admin') {
+    return handleAdminQuery(q)
   }
+  return handlePlayerQuery(q, user)
 }
