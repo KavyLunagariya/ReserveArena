@@ -1,7 +1,7 @@
 import { Arena, Booking, Equipment, Expense, User } from './models.js'
 
 const BLOCKED_KEYWORDS_REGEX =
-  /\b(revenue|profit|profits|net|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|all\s+payments|everyone(?:'s)?\s+payments|club\s+payments|payment\s+breakdown|admin|admins|ledger|financial|financials)\b/i
+  /\b(revenue|profit|profits|net\s+(?:profit|profits|income|earnings|revenue|margin|worth|loss|balance|total)|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|all\s+payments|everyone(?:'s)?\s+payments|club\s+payments|payment\s+breakdown|admin|admins|ledger|financial|financials)\b/i
 
 const PAYMENT_INTENT_REGEX =
   /\b(payment|payments|pay|upi|card|cash|counter|checkout|method|methods)\b/i
@@ -49,25 +49,198 @@ function formatNiceDate(rawDate) {
   })
 }
 
+function detectSportIntent(q) {
+  if (/\b(football|soccer)\b/i.test(q)) {
+    return { regex: /football/i, regexLabel: '/football/i', sport: 'Football' }
+  }
+  if (/\b(pickleball)\b/i.test(q)) {
+    return { regex: /pickleball/i, regexLabel: '/pickleball/i', sport: 'Pickleball' }
+  }
+  if (/\b(cricket)\b/i.test(q)) {
+    return { regex: /cricket/i, regexLabel: '/cricket/i', sport: 'Cricket' }
+  }
+  const hasBookingIntent =
+    /\b(book|reserve|slot|slots|hour|hours|hr|hrs|open|available|availability)\b/i.test(q) &&
+    !/\b(all|arenas|turfs|courts|rates|prices|pricing)\b/i.test(q)
+  if (hasBookingIntent) {
+    if (/\bturf\b/i.test(q)) {
+      return { regex: /football/i, regexLabel: '/football/i', sport: 'Football' }
+    }
+    if (/\bcourt\b/i.test(q)) {
+      return { regex: /pickleball/i, regexLabel: '/pickleball/i', sport: 'Pickleball' }
+    }
+    if (/\bnet\b/i.test(q)) {
+      return { regex: /cricket/i, regexLabel: '/cricket/i', sport: 'Cricket' }
+    }
+  }
+  return null
+}
+
+function detectRequestedHours(q) {
+  const match = /\b(\d+)\s*(hour|hours|hr|hrs)\b/i.exec(q)
+  if (!match) return null
+  const hrs = Number(match[1])
+  if (!Number.isFinite(hrs) || hrs <= 0) return null
+  return Math.min(24, hrs)
+}
+
 function buildResponse({
   reply,
   query,
   blocked = false,
   summary = null,
   items = null,
+  action = null,
 }) {
   return {
     reply,
     ...(summary ? { summary } : {}),
     ...(Array.isArray(items) ? { items } : {}),
+    ...(action ? { action } : {}),
     query_executed: query,
     sql_query: query,
     blocked,
   }
 }
 
+async function handleSportBookingQuery({ sportInfo, requestedHours }) {
+  const queryPrefix = `Arena.findOne({ sport: ${sportInfo.regexLabel} })`
+  const arena = await Arena.findOne(
+    { sport: sportInfo.regex },
+    { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
+  ).lean()
+
+  if (!arena) {
+    return buildResponse({
+      query: queryPrefix,
+      reply: `No arena matching ${sportInfo.sport} was found in the arenas collection.`,
+    })
+  }
+
+  const slotsQuery = `Booking.find({ arena_id: ${arena.id}, status: /^(pending|confirmed)$/i }, { date: 1, slot: 1, status: 1, _id: 0 }).sort({ date: 1, slot: 1 })`
+  const fullQuery = `${queryPrefix}; ${slotsQuery}`
+
+  const lockedRows = await Booking.find(
+    { arena_id: arena.id, status: { $regex: /^(pending|confirmed)$/i } },
+    { date: 1, slot: 1, status: 1, _id: 0 }
+  )
+    .sort({ date: 1, slot: 1 })
+    .lean()
+
+  const baseRate = Number(arena.base_rate || 0)
+  const peakRate = Number(arena.peak_rate || 0)
+  const stdTotal = requestedHours ? requestedHours * baseRate : null
+  const peakTotal = requestedHours ? requestedHours * peakRate : null
+
+  const items = [
+    {
+      type: 'arena',
+      title: arena.name,
+      sport: arena.sport,
+      baseRate,
+      peakRate,
+      rating: arena.rating,
+      unit: 'per hour',
+    },
+  ]
+
+  if (requestedHours) {
+    items.push(
+      {
+        type: 'metric',
+        label: `${requestedHours} Hour${requestedHours === 1 ? '' : 's'} · Standard Rate`,
+        note: `${requestedHours} hr${requestedHours === 1 ? '' : 's'} × ${formatINR(baseRate)}/hr (06:00 AM – 07:00 PM)`,
+        value: formatINR(stdTotal),
+        tone: 'emerald',
+      },
+      {
+        type: 'metric',
+        label: `${requestedHours} Hour${requestedHours === 1 ? '' : 's'} · Peak Rate`,
+        note: `${requestedHours} hr${requestedHours === 1 ? '' : 's'} × ${formatINR(peakRate)}/hr (07:00 PM – 10:00 PM)`,
+        value: formatINR(peakTotal),
+        tone: 'amber',
+      }
+    )
+  }
+
+  if (lockedRows.length === 0) {
+    items.push({
+      type: 'metric',
+      label: `${arena.name} Schedule`,
+      note: '0 held bookings across the weekly schedule',
+      value: 'All Slots Open',
+      tone: 'emerald',
+    })
+  } else {
+    lockedRows.slice(0, 5).forEach((r) => {
+      items.push({
+        type: 'slot',
+        arenaName: arena.name,
+        date: formatNiceDate(r.date),
+        slot: r.slot,
+        status: String(r.status || 'pending').toLowerCase(),
+      })
+    })
+  }
+
+  const summary = requestedHours
+    ? {
+        title: `${arena.name} — ${requestedHours}-Hour Estimate`,
+        subtitle: `Standard: ${formatINR(stdTotal)} · Peak: ${formatINR(peakTotal)} · ${lockedRows.length} held slot(s)`,
+      }
+    : {
+        title: `${arena.name} (${arena.sport})`,
+        subtitle: `Standard: ${formatINR(baseRate)}/hr · Peak: ${formatINR(peakRate)}/hr · ${lockedRows.length} held slot(s)`,
+      }
+
+  const lines = [
+    `${arena.name} (${arena.sport} · ★${arena.rating}):`,
+    `• Standard Rate: ${formatINR(baseRate)}/hr · Peak Rate: ${formatINR(peakRate)}/hr`,
+  ]
+  if (requestedHours) {
+    lines.push(
+      `• ${requestedHours}-Hour Standard Estimate: ${formatINR(stdTotal)} (${requestedHours} × ${formatINR(baseRate)})`,
+      `• ${requestedHours}-Hour Peak Estimate: ${formatINR(peakTotal)} (${requestedHours} × ${formatINR(peakRate)})`
+    )
+  }
+  lines.push(
+    lockedRows.length > 0
+      ? `• Live Held Slots (${lockedRows.length}): ${lockedRows
+          .slice(0, 5)
+          .map((r) => `${formatNiceDate(r.date)} ${r.slot} [${String(r.status).toUpperCase()}]`)
+          .join(', ')}`
+      : '• Live Availability: All weekly schedule slots are currently Open.'
+  )
+
+  return buildResponse({
+    query: fullQuery,
+    summary,
+    items,
+    action: {
+      type: 'OPEN_SCHEDULE',
+      arenaId: arena.id,
+      sport: arena.sport,
+      arenaName: arena.name,
+      label: `Select ${arena.sport} Slots on Schedule →`,
+    },
+    reply: lines.join('\n'),
+  })
+}
+
 async function handleAdminQuery(q) {
-  // 0. Payment options & live confirmed breakdown by paymentMethod
+  // 0. Sport-specific booking/rate/availability query
+  const sportInfo = detectSportIntent(q)
+  const requestedHours = detectRequestedHours(q)
+  if (
+    sportInfo &&
+    !/\b(revenue|profit|net|margin|expense|expenses|cost|by\s+arena|breakdown|all\s+bookings|booked\s+slots?)\b/i.test(
+      q
+    )
+  ) {
+    return handleSportBookingQuery({ sportInfo, requestedHours })
+  }
+
+  // 0b. Payment options & live confirmed breakdown by paymentMethod
   if (PAYMENT_INTENT_REGEX.test(q)) {
     const query =
       "Booking.distinct('paymentMethod'); Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: { $ifNull: ['$paymentMethod', 'UPI'] }, bookings: { $sum: 1 }, amount: { $sum: '$amount' } } }, { $sort: { amount: -1 } }])"
@@ -586,7 +759,20 @@ async function handleAdminQuery(q) {
 async function handlePlayerQuery(q, user) {
   const uid = Number(user.id)
 
-  // 0. Supported payment options & user's own payment records (strictly scoped to user_id)
+  // 0a. Sport-specific booking, rate, availability & duration estimate (never mixes other sports)
+  const asksPersonal =
+    /\b(my|mine)\b/.test(q) &&
+    /\b(booking|bookings|reservation|reservations|pass|passes|spend|spent|paid|total|status|history)\b/.test(
+      q
+    )
+  const sportInfo = detectSportIntent(q)
+  const requestedHours = detectRequestedHours(q)
+
+  if (sportInfo && !asksPersonal && !PAYMENT_INTENT_REGEX.test(q)) {
+    return handleSportBookingQuery({ sportInfo, requestedHours })
+  }
+
+  // 0b. Supported payment options & user's own payment records (strictly scoped to user_id)
   if (PAYMENT_INTENT_REGEX.test(q)) {
     const query = `Booking.distinct('paymentMethod'); Booking.find({ user_id: ${uid} }, { id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, paymentMethod: 1, paymentRef: 1, status: 1, _id: 0 }).sort({ id: -1 })`
     const [distinctRaw, myBookings] = await Promise.all([
@@ -778,10 +964,6 @@ async function handlePlayerQuery(q, user) {
   }
 
   // 3. Slot Availability (pending + confirmed block slots; cancelled frees them; never leak user_id or amount)
-  const asksPersonal =
-    /\b(my|mine)\b/.test(q) &&
-    /\b(booking|bookings|reservation|reservations|pass|passes|spend|spent|paid|total|status)\b/.test(q)
-
   if (!asksPersonal && /\b(slot|slots|available|availability|free|open|booked)\b/.test(q)) {
     const query =
       'Booking.find({ status: /^(pending|confirmed)$/i }, { arena_name: 1, date: 1, slot: 1, status: 1, _id: 0 }).sort({ date: 1, slot: 1 })'
