@@ -46,6 +46,7 @@ const bookingSchema = new mongoose.Schema(
     slot: { type: String, required: true },
     slots: { type: [String], default: [] },
     durationHours: { type: Number, default: 1 },
+    batchId: { type: String, default: null, index: true },
     equipment: {
       type: [
         new mongoose.Schema(

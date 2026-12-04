@@ -111,6 +111,7 @@ function serializeBooking(doc, userName = '') {
     slot: doc.slot,
     slots,
     durationHours: Number(doc.durationHours || slots.length || 1),
+    batchId: doc.batchId || null,
     equipment: Array.isArray(doc.equipment) ? doc.equipment : [],
     amount: doc.amount,
     status: String(doc.status || 'pending').toLowerCase(),
@@ -392,6 +393,232 @@ app.post('/api/bookings', async (req, res) => {
       })
     }
     return res.status(500).json({ detail: 'Failed to create booking.' })
+  }
+})
+
+// POST /api/bookings/batch (atomic multi-day, multi-slot batch reservation)
+app.post('/api/bookings/batch', async (req, res) => {
+  const batchId = `BATCH-${Date.now()}`
+  try {
+    const userId = Number(req.body?.userId ?? req.body?.user_id)
+    const items = Array.isArray(req.body?.items) ? req.body.items : []
+    const requestedEquipment = Array.isArray(req.body?.equipment)
+      ? req.body.equipment
+      : []
+
+    if (!userId || items.length === 0) {
+      return res.status(400).json({
+        detail: 'userId and at least one booking slot item are required.',
+      })
+    }
+
+    const [user, allArenas, dbEquipment] = await Promise.all([
+      User.findOne({ id: userId }).lean(),
+      Arena.find({}).lean(),
+      Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).lean(),
+    ])
+
+    if (!user) {
+      return res.status(404).json({ detail: 'User not found.' })
+    }
+
+    const arenaById = new Map(allArenas.map((a) => [a.id, a]))
+    const equipById = new Map(dbEquipment.map((e) => [e.id, e]))
+    const equipByName = new Map(
+      dbEquipment.map((e) => [e.name.toLowerCase(), e])
+    )
+
+    const verifiedEquipment = []
+    let equipmentTotal = 0
+    for (const eq of requestedEquipment) {
+      const matched =
+        (eq?.id !== undefined && equipById.get(Number(eq.id))) ||
+        (eq?.name && equipByName.get(String(eq.name).toLowerCase()))
+      if (matched) {
+        verifiedEquipment.push({
+          id: matched.id,
+          name: matched.name,
+          price: matched.price,
+        })
+        equipmentTotal += Number(matched.price)
+      }
+    }
+
+    // 1. Validate every item and check for intra-batch or DB slot conflicts before inserting anything
+    const preparedItems = []
+    const seenKeys = new Set()
+
+    for (const item of items) {
+      const arenaId = Number(item?.arenaId ?? item?.arena_id)
+      const date = String(item?.date || '').trim()
+      const rawStartSlot = String(
+        item?.startSlot ?? item?.slot ?? ''
+      ).trim()
+      const durationHours = Number(item?.durationHours ?? 1)
+
+      if (!arenaId || !date || !rawStartSlot) {
+        return res.status(400).json({
+          detail: 'Each batch item must include arenaId, date, and slot.',
+        })
+      }
+
+      if (
+        !Number.isInteger(durationHours) ||
+        durationHours < 1 ||
+        durationHours > 4
+      ) {
+        return res.status(400).json({
+          detail: 'durationHours must be an integer between 1 and 4.',
+        })
+      }
+
+      const arena = arenaById.get(arenaId)
+      if (!arena) {
+        return res.status(404).json({ detail: `Arena #${arenaId} not found.` })
+      }
+
+      const startHour = parseStartHour(rawStartSlot)
+      if (
+        startHour === null ||
+        startHour < OPENING_HOUR ||
+        startHour + durationHours > CLOSING_HOUR
+      ) {
+        return res.status(400).json({
+          detail: `Selected slot (${rawStartSlot}) exceeds operating hours (06:00 AM - 10:00 PM).`,
+        })
+      }
+
+      const requestedSlots = Array.from({ length: durationHours }, (_, idx) =>
+        buildHourlySlotRange(startHour + idx)
+      )
+      const legacyStartLabels = Array.from({ length: durationHours }, (_, idx) =>
+        formatHourLabel(startHour + idx)
+      )
+      const displaySlotRange = `${formatHourLabel(startHour)} - ${formatHourLabel(
+        startHour + durationHours
+      )}`
+
+      for (const hourRange of requestedSlots) {
+        const intraKey = `${arenaId}__${date}__${hourRange}`
+        if (seenKeys.has(intraKey)) {
+          return res.status(409).json({
+            detail: `Duplicate slot in cart: ${arena.name} on ${date} (${hourRange}).`,
+          })
+        }
+        seenKeys.add(intraKey)
+      }
+
+      const conflict = await Booking.findOne({
+        arena_id: arenaId,
+        date,
+        status: { $regex: /^(pending|confirmed)$/i },
+        $or: [
+          { slots: { $in: requestedSlots } },
+          { slot: { $in: [...requestedSlots, ...legacyStartLabels] } },
+        ],
+      }).lean()
+
+      if (conflict) {
+        return res.status(409).json({
+          detail: `Slot conflict: ${arena.name} on ${date} (${displaySlotRange}) is already booked or pending approval.`,
+        })
+      }
+
+      const isPeakStart = startHour >= 19
+      const hourlyRate = isPeakStart ? arena.peak_rate : arena.base_rate
+      const courtPrice = hourlyRate * durationHours
+
+      preparedItems.push({
+        arena,
+        date,
+        displaySlotRange,
+        requestedSlots,
+        durationHours,
+        courtPrice,
+      })
+    }
+
+    // 2. Build documents with sequential IDs and shared batchId
+    let nextId = await getNextSequentialId(Booking)
+    const docsToInsert = preparedItems.map((entry, idx) => ({
+      id: nextId + idx,
+      user_id: userId,
+      arena_id: entry.arena.id,
+      arena_name: entry.arena.name,
+      date: entry.date,
+      slot: entry.displaySlotRange,
+      slots: entry.requestedSlots,
+      durationHours: entry.durationHours,
+      batchId,
+      equipment: idx === 0 ? verifiedEquipment : [],
+      amount: entry.courtPrice + (idx === 0 ? equipmentTotal : 0),
+      status: 'pending',
+    }))
+
+    const createdDocs = await Booking.insertMany(docsToInsert, { ordered: true })
+    const totalAmount = createdDocs.reduce(
+      (sum, doc) => sum + Number(doc.amount || 0),
+      0
+    )
+
+    return res.status(201).json({
+      batchId,
+      totalAmount,
+      bookings: createdDocs.map((doc) => serializeBooking(doc, user.name)),
+    })
+  } catch (err) {
+    await Booking.deleteMany({ batchId }).catch(() => {})
+    if (err?.code === 11000) {
+      return res.status(409).json({
+        detail:
+          'One or more slots in your cart were just booked by another player. Please refresh and try again.',
+      })
+    }
+    return res.status(500).json({ detail: 'Failed to create batch booking.' })
+  }
+})
+
+// PATCH /api/admin/bookings/batch/:batchId/status (Owner Admin confirms or cancels a whole batch)
+app.patch('/api/admin/bookings/batch/:batchId/status', async (req, res) => {
+  try {
+    const admin = await verifyAdminHeader(req, res)
+    if (!admin) return
+
+    const batchId = String(req.params.batchId || '').trim()
+    const nextStatus = String(req.body?.status || '')
+      .trim()
+      .toLowerCase()
+
+    if (!batchId) {
+      return res.status(400).json({ detail: 'batchId is required.' })
+    }
+    if (!['confirmed', 'cancelled'].includes(nextStatus)) {
+      return res.status(400).json({
+        detail: "Status must be either 'confirmed' or 'cancelled'.",
+      })
+    }
+
+    const result = await Booking.updateMany({ batchId }, { status: nextStatus })
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ detail: 'Batch booking not found.' })
+    }
+
+    const [updatedDocs, users] = await Promise.all([
+      Booking.find({ batchId }).sort({ id: 1 }).lean(),
+      User.find({}, { _id: 0, id: 1, name: 1 }).lean(),
+    ])
+    const nameByUserId = new Map(users.map((u) => [u.id, u.name]))
+
+    return res.json({
+      batchId,
+      status: nextStatus,
+      updatedCount: updatedDocs.length,
+      bookings: updatedDocs.map((doc) =>
+        serializeBooking(doc, nameByUserId.get(doc.user_id) || '')
+      ),
+    })
+  } catch {
+    return res.status(500).json({ detail: 'Failed to update batch booking status.' })
   }
 })
 
