@@ -1,7 +1,28 @@
 import { Arena, Booking, Equipment, Expense, User } from './models.js'
 
 const BLOCKED_KEYWORDS_REGEX =
-  /\b(revenue|profit|profits|net|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|admin|admins|ledger|financial|financials)\b/i
+  /\b(revenue|profit|profits|net|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|all\s+payments|everyone(?:'s)?\s+payments|club\s+payments|payment\s+breakdown|admin|admins|ledger|financial|financials)\b/i
+
+const PAYMENT_INTENT_REGEX =
+  /\b(payment|payments|pay|upi|card|cash|counter|checkout|method|methods)\b/i
+
+const SUPPORTED_PAYMENT_METHODS = [
+  {
+    id: 'UPI / QR',
+    label: 'UPI / QR',
+    subtitle: 'Instant GPay, PhonePe, Paytm scan',
+  },
+  {
+    id: 'Credit / Debit Card',
+    label: 'Credit / Debit Card',
+    subtitle: 'Visa, Mastercard, RuPay encrypted',
+  },
+  {
+    id: 'Pay at Turf Counter',
+    label: 'Pay at Turf Counter',
+    subtitle: 'Hold slot & pay cash/UPI on arrival',
+  },
+]
 
 const NO_DB_MATCH_REPLY =
   'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
@@ -46,6 +67,91 @@ function buildResponse({
 }
 
 async function handleAdminQuery(q) {
+  // 0. Payment options & live confirmed breakdown by paymentMethod
+  if (PAYMENT_INTENT_REGEX.test(q)) {
+    const query =
+      "Booking.distinct('paymentMethod'); Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: { $ifNull: ['$paymentMethod', 'UPI'] }, bookings: { $sum: 1 }, amount: { $sum: '$amount' } } }, { $sort: { amount: -1 } }])"
+    const [distinctRaw, confirmedAgg] = await Promise.all([
+      Booking.distinct('paymentMethod'),
+      Booking.aggregate([
+        { $match: { status: { $regex: /^confirmed$/i } } },
+        {
+          $group: {
+            _id: { $ifNull: ['$paymentMethod', 'UPI'] },
+            bookings: { $sum: 1 },
+            amount: { $sum: '$amount' },
+          },
+        },
+        { $sort: { amount: -1 } },
+      ]),
+    ])
+
+    const distinctSet = new Set([
+      ...distinctRaw.map((m) => String(m || '').trim()).filter(Boolean),
+      ...confirmedAgg.map((r) => String(r._id || '').trim()).filter(Boolean),
+    ])
+    const distinctMethods = Array.from(distinctSet)
+    const totalConfirmedBookings = confirmedAgg.reduce(
+      (sum, r) => sum + Number(r.bookings || 0),
+      0
+    )
+    const totalConfirmedAmount = confirmedAgg.reduce(
+      (sum, r) => sum + Number(r.amount || 0),
+      0
+    )
+
+    const aggByLower = new Map(
+      confirmedAgg.map((r) => [String(r._id || 'UPI').toLowerCase(), r])
+    )
+
+    const items = [
+      ...confirmedAgg.map((r) => ({
+        type: 'revenue_arena',
+        title: String(r._id || 'UPI'),
+        subtitle: `${r.bookings} confirmed booking${r.bookings === 1 ? '' : 's'} · Recorded in MongoDB`,
+        amount: Number(r.amount || 0),
+      })),
+      ...SUPPORTED_PAYMENT_METHODS.filter(
+        (m) => !aggByLower.has(m.id.toLowerCase())
+      ).map((m) => ({
+        type: 'metric',
+        label: m.label,
+        note: `${m.subtitle} · 0 confirmed yet`,
+        value: 'Supported',
+        tone: 'emerald',
+      })),
+    ]
+
+    const breakdownLines =
+      confirmedAgg.length > 0
+        ? confirmedAgg.map(
+            (r) =>
+              `• ${r._id}: ${formatINR(r.amount)} (${r.bookings} confirmed booking${
+                r.bookings === 1 ? '' : 's'
+              })`
+          )
+        : ['• 0 confirmed bookings recorded yet']
+
+    const supportedLine = SUPPORTED_PAYMENT_METHODS.map((m) => m.label).join(', ')
+
+    return buildResponse({
+      query,
+      summary: {
+        title: 'Payment Methods & Confirmed Breakdown',
+        subtitle: `${totalConfirmedBookings} confirmed booking(s) · ${formatINR(
+          totalConfirmedAmount
+        )} · ${distinctMethods.length} distinct method(s) in DB`,
+      },
+      items,
+      reply: [
+        `Supported Checkout Options: ${supportedLine}.`,
+        `Live DB Distinct Methods: ${distinctMethods.length > 0 ? distinctMethods.join(', ') : 'None yet'}.`,
+        'Confirmed Bookings by Payment Method:',
+        ...breakdownLines,
+      ].join('\n'),
+    })
+  }
+
   // 1. Revenue breakdown by arena (confirmed bookings only)
   if (/\b(by\s+arena|breakdown|per\s+arena)\b/.test(q)) {
     const query =
@@ -479,6 +585,124 @@ async function handleAdminQuery(q) {
 
 async function handlePlayerQuery(q, user) {
   const uid = Number(user.id)
+
+  // 0. Supported payment options & user's own payment records (strictly scoped to user_id)
+  if (PAYMENT_INTENT_REGEX.test(q)) {
+    const query = `Booking.distinct('paymentMethod'); Booking.find({ user_id: ${uid} }, { id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, paymentMethod: 1, paymentRef: 1, status: 1, _id: 0 }).sort({ id: -1 })`
+    const [distinctRaw, myBookings] = await Promise.all([
+      Booking.distinct('paymentMethod'),
+      Booking.find(
+        { user_id: uid },
+        {
+          id: 1,
+          arena_name: 1,
+          date: 1,
+          slot: 1,
+          amount: 1,
+          paymentMethod: 1,
+          paymentRef: 1,
+          status: 1,
+          _id: 0,
+        }
+      )
+        .sort({ id: -1 })
+        .lean(),
+    ])
+
+    const distinctSet = new Set(
+      distinctRaw.map((m) => String(m || '').trim().toLowerCase()).filter(Boolean)
+    )
+    const myUsedMethods = Array.from(
+      new Set(
+        myBookings
+          .map((b) => String(b.paymentMethod || '').trim())
+          .filter(Boolean)
+      )
+    )
+
+    const wantsPersonalHistory = /\b(my|history|transactions?|receipts?)\b/.test(q)
+
+    if (wantsPersonalHistory) {
+      const historyItems = myBookings.map((r) => ({
+        type: 'booking',
+        id: r.id,
+        arenaName: r.arena_name,
+        date: formatNiceDate(r.date),
+        rawDate: r.date,
+        slot: `${r.slot} · ${r.paymentMethod || 'UPI'}${
+          r.paymentRef ? ` (${r.paymentRef})` : ''
+        }`,
+        amount: Number(r.amount || 0),
+        status: String(r.status || 'pending').toLowerCase(),
+      }))
+
+      const lines =
+        historyItems.length > 0
+          ? historyItems.map(
+              (b) =>
+                `• #${b.id} ${b.arenaName} — ${b.date} · ${b.slot} · ${formatINR(b.amount)} [${b.status.toUpperCase()}]`
+            )
+          : ['• No bookings found under your account yet.']
+
+      return buildResponse({
+        query,
+        summary: {
+          title: `${user.name} — Payment History (${myBookings.length})`,
+          subtitle: `Supported: UPI / QR · Card · Pay at Turf Counter`,
+        },
+        items: historyItems,
+        reply: `${user.name}'s Payment History (${myBookings.length} booking(s)):\n${lines.join('\n')}`,
+      })
+    }
+
+    const optionItems = SUPPORTED_PAYMENT_METHODS.map((m) => {
+      const seenInDb =
+        distinctSet.has(m.id.toLowerCase()) ||
+        (m.id === 'UPI / QR' && distinctSet.has('upi'))
+      return {
+        type: 'metric',
+        label: m.label,
+        note: seenInDb
+          ? `${m.subtitle} · Active in live bookings`
+          : m.subtitle,
+        value: 'Available',
+        tone: 'emerald',
+      }
+    })
+
+    if (myBookings.length > 0) {
+      optionItems.push({
+        type: 'metric',
+        label: `${user.name}'s Booking Payments`,
+        note: `Methods used: ${myUsedMethods.join(', ') || 'UPI'}`,
+        value: `${myBookings.length} record${myBookings.length === 1 ? '' : 's'}`,
+        tone: 'amber',
+      })
+    }
+
+    const optionLines = SUPPORTED_PAYMENT_METHODS.map(
+      (m) => `• ${m.label} — ${m.subtitle}`
+    )
+
+    return buildResponse({
+      query,
+      summary: {
+        title: 'Supported ReserveArena Payment Options',
+        subtitle:
+          myBookings.length > 0
+            ? `3 checkout methods · ${myBookings.length} personal payment record(s)`
+            : '3 checkout methods available at Review & Pay',
+      },
+      items: optionItems,
+      reply: [
+        'Supported ReserveArena Payment Options:',
+        ...optionLines,
+        myBookings.length > 0
+          ? `Your account has ${myBookings.length} booking(s) recorded using: ${myUsedMethods.join(', ')}.`
+          : 'Your account currently has 0 payment records in the bookings collection.',
+      ].join('\n'),
+    })
+  }
 
   // 1. Equipment add-ons
   if (/\b(equipment|gear|rental|rentals|addon|addons|paddle|bib|bibs|kit|ball)\b/.test(q)) {
