@@ -1,4 +1,9 @@
 import { Arena, Booking, Equipment, Expense, User } from './models.js'
+import {
+  getNowIST,
+  getRollingScheduleDays,
+  isSlotExpired,
+} from './timeUtils.js'
 
 const BLOCKED_KEYWORDS_REGEX =
   /\b(revenue|profit|profits|net\s+(?:profit|profits|income|earnings|revenue|margin|worth|loss|balance|total)|expense|expenses|cost|costs|income|earnings|salary|salaries|margin|user|users|member|members|player|players|customer|customers|email|emails|password|passwords|all\s+bookings|other\s+bookings|everyone(?:'s)?\s+bookings|who\s+booked|all\s+payments|everyone(?:'s)?\s+payments|club\s+payments|payment\s+breakdown|admin|admins|ledger|financial|financials)\b/i
@@ -9,12 +14,48 @@ const PAYMENT_KEYWORDS_REGEX =
 const EQUIPMENT_KEYWORDS_REGEX =
   /\b(equipment|gear|rental|rentals|rent|addon|addons|paddle|paddles|bib|bibs|kit|kits|ball|balls|stumps|bat|bats|racket|rackets)\b/i
 
-const SCHEDULE_DAYS = [
-  { key: '2026-12-07', dayName: 'Monday', shortDay: 'Mon', shortLabel: 'Mon 7 Dec' },
-  { key: '2026-12-08', dayName: 'Tuesday', shortDay: 'Tue', shortLabel: 'Tue 8 Dec' },
-  { key: '2026-12-09', dayName: 'Wednesday', shortDay: 'Wed', shortLabel: 'Wed 9 Dec' },
-  { key: '2026-12-10', dayName: 'Thursday', shortDay: 'Thu', shortLabel: 'Thu 10 Dec' },
-  { key: '2026-12-11', dayName: 'Friday', shortDay: 'Fri', shortLabel: 'Fri 11 Dec' },
+function getLiveScheduleDays() {
+  return getRollingScheduleDays(5).map((d) => ({
+    ...d,
+    shortLabel: `${d.shortDay} (${d.shortDate})`,
+  }))
+}
+
+const MONTH_NAME_TO_INDEX = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+}
+
+const WEEKDAY_TOKEN_TO_DOW = [
+  { regex: /\b(sun|sunday)\b/i, dow: 0 },
+  { regex: /\b(mon|monday)\b/i, dow: 1 },
+  { regex: /\b(tue|tues|tuesday)\b/i, dow: 2 },
+  { regex: /\b(wed|wednesday)\b/i, dow: 3 },
+  { regex: /\b(thu|thur|thurs|thursday)\b/i, dow: 4 },
+  { regex: /\b(fri|friday)\b/i, dow: 5 },
+  { regex: /\b(sat|saturday)\b/i, dow: 6 },
 ]
 
 const OPENING_HOUR = 6
@@ -332,25 +373,75 @@ function extractTimeEntity(q) {
 }
 
 function extractDateEntity(q) {
+  const liveDays = getLiveScheduleDays()
+  const nowIST = getNowIST()
+
   const isoMatch = /\b(\d{4}-\d{2}-\d{2})\b/.exec(q)
   if (isoMatch) {
-    const known = SCHEDULE_DAYS.find((d) => d.key === isoMatch[1])
-    return known || { key: isoMatch[1], shortLabel: formatNiceDate(isoMatch[1]) }
+    const known = liveDays.find((d) => d.key === isoMatch[1])
+    return (
+      known || {
+        key: isoMatch[1],
+        shortDay: formatNiceDate(isoMatch[1]),
+        shortLabel: formatNiceDate(isoMatch[1]),
+      }
+    )
   }
+
+  if (/\b(today|tonight)\b/i.test(q)) return liveDays[0]
+  if (/\b(tomorrow|tmrw|tommorow)\b/i.test(q)) return liveDays[1]
 
   const dayMonthMatch =
-    /\b0?(7|8|9|10|11)\s*(?:dec|december)\b/i.exec(q) ||
-    /\b(?:dec|december)\s*0?(7|8|9|10|11)\b/i.exec(q)
+    /\b(\d{1,2})\s*(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\b/i.exec(
+      q
+    ) ||
+    /\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\s*(\d{1,2})\b/i.exec(
+      q
+    )
   if (dayMonthMatch) {
-    const dayNum = String(dayMonthMatch[1]).padStart(2, '0')
-    return SCHEDULE_DAYS.find((d) => d.key === `2026-12-${dayNum}`) || null
+    const firstIsNum = /^\d+$/.test(dayMonthMatch[1])
+    const dayNum = Number(firstIsNum ? dayMonthMatch[1] : dayMonthMatch[2])
+    const monthName = String(
+      firstIsNum ? dayMonthMatch[2] : dayMonthMatch[1]
+    ).toLowerCase()
+    const monthNum = MONTH_NAME_TO_INDEX[monthName]
+    if (monthNum && dayNum >= 1 && dayNum <= 31) {
+      const targetKey = `${nowIST.year}-${String(monthNum).padStart(2, '0')}-${String(
+        dayNum
+      ).padStart(2, '0')}`
+      const known = liveDays.find((d) => d.key === targetKey)
+      return (
+        known || {
+          key: targetKey,
+          shortDay: formatNiceDate(targetKey),
+          shortLabel: formatNiceDate(targetKey),
+        }
+      )
+    }
   }
 
-  if (/\b(mon|monday)\b/i.test(q)) return SCHEDULE_DAYS[0]
-  if (/\b(tue|tues|tuesday)\b/i.test(q)) return SCHEDULE_DAYS[1]
-  if (/\b(wed|wednesday)\b/i.test(q)) return SCHEDULE_DAYS[2]
-  if (/\b(thu|thur|thurs|thursday)\b/i.test(q)) return SCHEDULE_DAYS[3]
-  if (/\b(fri|friday)\b/i.test(q)) return SCHEDULE_DAYS[4]
+  for (const entry of WEEKDAY_TOKEN_TO_DOW) {
+    if (entry.regex.test(q)) {
+      const rollingMatch = liveDays.find((d) => {
+        const dt = new Date(`${d.key}T00:00:00Z`)
+        return dt.getUTCDay() === entry.dow
+      })
+      if (rollingMatch) return rollingMatch
+
+      // Fallback to next upcoming occurrence of that weekday in IST
+      const todayDow = new Date(`${nowIST.dateStr}T00:00:00Z`).getUTCDay()
+      const delta = (entry.dow - todayDow + 7) % 7
+      const futureDt = new Date(
+        Date.UTC(nowIST.year, nowIST.month - 1, nowIST.day + delta)
+      )
+      const futureKey = futureDt.toISOString().slice(0, 10)
+      return {
+        key: futureKey,
+        shortDay: formatNiceDate(futureKey),
+        shortLabel: formatNiceDate(futureKey),
+      }
+    }
+  }
 
   return null
 }
@@ -495,8 +586,10 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     })
   }
 
+  const liveScheduleDays = getLiveScheduleDays()
+  const nowIST = getNowIST()
   const arenaIds = arenas.map((a) => a.id)
-  const targetDays = dateFilter ? [dateFilter] : SCHEDULE_DAYS
+  const targetDays = dateFilter ? [dateFilter] : liveScheduleDays
   const dateKeys = targetDays.map((d) => d.key)
 
   const lockFilter = {
@@ -581,10 +674,17 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
 
       const openDays = []
       const bookedDays = []
+      const expiredDays = []
+      const targetSlotRange = `${formatHourLabel(targetHour)} - ${formatHourLabel(
+        targetHour + 1
+      )}`
       for (const day of targetDays) {
         const lock = lockStatusMap.get(`${arena.id}__${day.key}__${targetHour}`)
+        const expired = isSlotExpired(day.key, targetSlotRange, nowIST)
         if (lock) {
           bookedDays.push({ label: day.shortLabel, status: lock.toUpperCase() })
+        } else if (expired) {
+          expiredDays.push(day.shortLabel)
         } else {
           openDays.push(day.shortLabel)
         }
@@ -597,9 +697,11 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
 
       const statusBadge =
         openDays.length === 0
-          ? bookedDays[0]?.status === 'PENDING'
-            ? 'PENDING'
-            : 'BOOKED'
+          ? bookedDays.length > 0
+            ? bookedDays[0].status === 'PENDING'
+              ? 'PENDING'
+              : 'BOOKED'
+            : 'CLOSED'
           : targetDays.length === 1
           ? 'OPEN'
           : `${openDays.length}/${targetDays.length} OPEN`
@@ -616,16 +718,28 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
         openText:
           openDays.length > 0
             ? `Open: ${openDays.join(', ')}`
+            : expiredDays.length === targetDays.length
+            ? `Time has passed on ${expiredDays.join(', ')} (Closed)`
             : `No open ${timeFilter.startLabel} slots`,
-        bookedText:
+        bookedText: [
           bookedDays.length > 0
             ? `Held: ${bookedDays.map((b) => `${b.label} (${b.status})`).join(', ')}`
             : '',
+          expiredDays.length > 0 && bookedDays.length === 0 && openDays.length > 0
+            ? `Passed: ${expiredDays.join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
       })
 
       lines.push(
         `• ${arena.name} (${rateTag}${quoteNote}): ${
-          openDays.length > 0 ? `OPEN on ${openDays.join(', ')}` : 'BOOKED'
+          openDays.length > 0
+            ? `OPEN on ${openDays.join(', ')}`
+            : expiredDays.length === targetDays.length
+            ? `CLOSED (time passed on ${expiredDays.join(', ')})`
+            : 'BOOKED'
         }${
           bookedDays.length > 0
             ? ` | Held: ${bookedDays.map((b) => `${b.label} [${b.status}]`).join(', ')}`
@@ -644,14 +758,13 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
       const periodHours = ALL_OPERATING_HOURS.filter((h) =>
         timeFilter.isPeak ? h >= 19 : h < 12
       )
-      const fallbackHours = periodHours.some(
-        (h) => !lockStatusMap.get(`${ctaArena.id}__${onlyDay.key}__${h}`)
-      )
+      const isHourAvailable = (h) =>
+        !lockStatusMap.get(`${ctaArena.id}__${onlyDay.key}__${h}`) &&
+        !isSlotExpired(onlyDay.key, `${formatHourLabel(h)} - ${formatHourLabel(h + 1)}`, nowIST)
+      const fallbackHours = periodHours.some(isHourAvailable)
         ? periodHours
         : ALL_OPERATING_HOURS
-      const openAlt = fallbackHours.filter(
-        (h) => !lockStatusMap.get(`${ctaArena.id}__${onlyDay.key}__${h}`)
-      )
+      const openAlt = fallbackHours.filter(isHourAvailable)
       if (openAlt.length > 0) {
         const preview = openAlt.slice(0, 6).map(formatHourLabel)
         items.push({
@@ -705,7 +818,9 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     const scopeLabel =
       targetDays.length === 1
         ? targetDays[0].shortLabel
-        : `${SCHEDULE_DAYS[0].shortLabel} – ${SCHEDULE_DAYS[SCHEDULE_DAYS.length - 1].shortLabel}`
+        : `${liveScheduleDays[0].shortLabel} – ${
+            liveScheduleDays[liveScheduleDays.length - 1].shortLabel
+          }`
     const titlePrefix = isPaymentQuery
       ? `Booking & Payment Ready · ${arenas.length === 1 ? ctaArena.name : timeFilter.rangeLabel}`
       : arenas.length === 1
@@ -724,6 +839,8 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
           ? `${totalOpenCount} of ${totalChecks} slot(s) OPEN · ${
               timeFilter.isPeak ? 'Peak Rates' : 'Standard Rates'
             }`
+          : items.length > 0 && items.every((i) => i.statusBadge === 'CLOSED')
+          ? 'Requested slot(s) have already passed (Closed)'
           : `All ${totalChecks} requested slot(s) currently held`,
       },
       items,
@@ -756,14 +873,18 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     const arena = arenas[0]
     const baseRate = Number(arena.base_rate || 0)
     const peakRate = Number(arena.peak_rate || 0)
-    const totalPossible = targetDays.length * ALL_OPERATING_HOURS.length
-    const openTotal = Math.max(
-      0,
-      totalPossible -
-        Array.from(lockStatusMap.keys()).filter((k) =>
-          k.startsWith(`${arena.id}__`)
-        ).length
-    )
+    let totalPossible = 0
+    let openTotal = 0
+    for (const day of targetDays) {
+      for (const h of ALL_OPERATING_HOURS) {
+        const range = `${formatHourLabel(h)} - ${formatHourLabel(h + 1)}`
+        if (isSlotExpired(day.key, range, nowIST)) continue
+        totalPossible += 1
+        if (!lockStatusMap.get(`${arena.id}__${day.key}__${h}`)) {
+          openTotal += 1
+        }
+      }
+    }
 
     items.push({
       type: 'arena',
@@ -882,20 +1003,26 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
         : `${formatINR(arena.base_rate)} base / ${formatINR(arena.peak_rate)} peak`
 
     let arenaOpenCount = 0
+    let arenaCheckableCount = 0
     const dayHighlights = []
     const heldHighlights = []
 
     for (const day of targetDays) {
       const openHours = []
       const heldHours = []
+      let dayCheckable = 0
       for (const h of hoursToCheck) {
+        const slotRange = `${formatHourLabel(h)} - ${formatHourLabel(h + 1)}`
         if (lockStatusMap.get(`${arena.id}__${day.key}__${h}`)) {
+          dayCheckable += 1
           heldHours.push(formatHourLabel(h))
-        } else {
+        } else if (!isSlotExpired(day.key, slotRange, nowIST)) {
+          dayCheckable += 1
           openHours.push(formatHourLabel(h))
         }
       }
       arenaOpenCount += openHours.length
+      arenaCheckableCount += dayCheckable
       if (targetDays.length === 1) {
         if (openHours.length > 0) {
           dayHighlights.push(
@@ -908,7 +1035,7 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
           heldHighlights.push(heldHours.join(', '))
         }
       } else if (openHours.length > 0) {
-        dayHighlights.push(`${day.shortDay} (${openHours.length}/${hoursToCheck.length})`)
+        dayHighlights.push(`${day.shortDay} (${openHours.length}/${dayCheckable || hoursToCheck.length})`)
       }
     }
 
@@ -917,7 +1044,7 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
       firstOpenArena = arena
     }
 
-    const totalPossible = targetDays.length * hoursToCheck.length
+    const totalPossible = arenaCheckableCount || targetDays.length * hoursToCheck.length
     items.push({
       type: 'availability',
       arenaId: arena.id,
@@ -947,7 +1074,9 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
   const scopeTitle =
     targetDays.length === 1
       ? `${targetDays[0].shortLabel} · ${windowLabel}`
-      : `${windowLabel} (${SCHEDULE_DAYS[0].shortLabel} – ${SCHEDULE_DAYS[4].shortLabel})`
+      : `${windowLabel} (${liveScheduleDays[0].shortLabel} – ${
+          liveScheduleDays[liveScheduleDays.length - 1].shortLabel
+        })`
 
   return buildResponse({
     query: fullQuery,

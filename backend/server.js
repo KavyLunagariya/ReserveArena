@@ -22,6 +22,11 @@ import {
 } from './models.js'
 import { handleRbacChat } from './rbacChatbot.js'
 import {
+  getNowIST,
+  getRollingScheduleDays,
+  isSlotExpired,
+} from './timeUtils.js'
+import {
   bookingCancelledTemplate,
   bookingConfirmedTemplate,
   sendAdminNewBookingAlertEmail,
@@ -172,6 +177,14 @@ app.get('/api/health', (_req, res) => {
     status: 'ok',
     service: 'ReserveArena Express + MongoDB Atlas API',
     database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+  })
+})
+
+// Real-time IST facility clock & 5-day rolling schedule metadata
+app.get('/api/schedule/meta', (_req, res) => {
+  res.json({
+    serverTimeIST: getNowIST(),
+    rollingDays: getRollingScheduleDays(5),
   })
 })
 
@@ -359,6 +372,12 @@ app.post('/api/bookings', async (req, res) => {
     const displaySlotRange = `${formatHourLabel(startHour)} - ${formatHourLabel(
       startHour + durationHours
     )}`
+
+    const nowIST = getNowIST()
+    if (requestedSlots.some((slotRange) => isSlotExpired(date, slotRange, nowIST))) {
+      const msg = `Slot ${displaySlotRange} on ${date} has already passed and can no longer be booked.`
+      return res.status(400).json({ error: msg, detail: msg })
+    }
 
     const [initialUser, arena, dbEquipment] = await Promise.all([
       Number.isFinite(userId) ? User.findOne({ id: userId }).lean() : Promise.resolve(null),
@@ -574,6 +593,7 @@ app.post('/api/bookings/batch', async (req, res) => {
     // 1. Validate every item and check for intra-batch or DB slot conflicts before inserting anything
     const preparedItems = []
     const seenKeys = new Set()
+    const batchNowIST = getNowIST()
 
     for (const item of items) {
       const arenaId = Number(item?.arenaId ?? item?.arena_id)
@@ -624,6 +644,15 @@ app.post('/api/bookings/batch', async (req, res) => {
       const displaySlotRange = `${formatHourLabel(startHour)} - ${formatHourLabel(
         startHour + durationHours
       )}`
+
+      if (
+        requestedSlots.some((slotRange) =>
+          isSlotExpired(date, slotRange, batchNowIST)
+        )
+      ) {
+        const msg = `Slot ${displaySlotRange} on ${date} has already passed and can no longer be booked.`
+        return res.status(400).json({ error: msg, detail: msg })
+      }
 
       for (const hourRange of requestedSlots) {
         const intraKey = `${arenaId}__${date}__${hourRange}`
