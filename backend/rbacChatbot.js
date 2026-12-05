@@ -261,6 +261,7 @@ async function handleTimeAvailabilityQuery({
   timeFilter,
   dateFilter,
   requestedHours,
+  isPaymentIntent = false,
 }) {
   if (timeFilter?.outOfHours) {
     return buildResponse({
@@ -449,22 +450,79 @@ async function handleTimeAvailabilityQuery({
       targetDays.length === 1
         ? targetDays[0].shortLabel
         : `${SCHEDULE_DAYS[0].shortLabel} – ${SCHEDULE_DAYS[SCHEDULE_DAYS.length - 1].shortLabel}`
-    const titlePrefix =
-      arenas.length === 1
-        ? `${primaryArena.name} · ${timeFilter.rangeLabel}`
-        : `${timeFilter.rangeLabel} Availability (${scopeLabel})`
+    const titlePrefix = isPaymentIntent
+      ? `Booking & Payment Ready · ${
+          arenas.length === 1 ? primaryArena.name : timeFilter.rangeLabel
+        }`
+      : arenas.length === 1
+      ? `${primaryArena.name} · ${timeFilter.rangeLabel}`
+      : `${timeFilter.rangeLabel} Availability (${scopeLabel})`
     const ctaArena = firstOpenArena || primaryArena
+    const primaryRate = timeFilter.isPeak
+      ? Number(ctaArena.peak_rate || 0)
+      : Number(ctaArena.base_rate || 0)
+
+    if (isPaymentIntent) {
+      const totalEstimate = requestedHours
+        ? primaryRate * requestedHours
+        : primaryRate
+      items.push(
+        {
+          type: 'metric',
+          label: requestedHours
+            ? `Verified Total (${requestedHours} Hr${requestedHours === 1 ? '' : 's'} · ${
+                timeFilter.isPeak ? 'Peak Rate' : 'Standard Rate'
+              })`
+            : `Verified Rate (${
+                timeFilter.isPeak ? 'Peak Rate' : 'Standard Rate'
+              } from Live Arena DB)`,
+          note: requestedHours
+            ? `${requestedHours} × ${formatINR(primaryRate)}/hr (${timeFilter.rangeLabel})`
+            : `${ctaArena.name} · ${timeFilter.rangeLabel}`,
+          value: requestedHours
+            ? formatINR(totalEstimate)
+            : `${formatINR(primaryRate)}/hr`,
+          tone: timeFilter.isPeak ? 'amber' : 'emerald',
+        },
+        {
+          type: 'metric',
+          label: 'Accepted Payment Modes',
+          note: SUPPORTED_PAYMENT_METHODS.map((m) => m.label).join(' · '),
+          value: 'Checkout Ready',
+          tone: 'emerald',
+        }
+      )
+      lines.push(
+        `• Verified Rate: ${formatINR(primaryRate)}/hr (${
+          timeFilter.isPeak ? 'Peak' : 'Standard'
+        } Rate from live Arena DB)`,
+        `• Accepted Payment Modes: ${SUPPORTED_PAYMENT_METHODS.map((m) => m.label).join(' · ')}`
+      )
+    }
+
+    const subtitleText = isPaymentIntent
+      ? `${timeFilter.rangeLabel} · ${formatINR(primaryRate)}/hr ${
+          timeFilter.isPeak ? 'Peak' : 'Standard'
+        } · ${totalOpenCount}/${totalChecks} OPEN`
+      : totalOpenCount > 0
+      ? `${totalOpenCount} of ${totalChecks} slot(s) OPEN${
+          targetDays.length === 1 ? ` on ${targetDays[0].shortLabel}` : ''
+        } · ${timeFilter.isPeak ? 'Peak Rates' : 'Standard Rates'}`
+      : `All ${totalChecks} requested slot(s) currently held`
+
+    const actionLabel = isPaymentIntent
+      ? `Proceed to Book & Pay for ${timeFilter.startLabel} ${ctaArena.sport} →`
+      : totalOpenCount > 0
+      ? `Book ${timeFilter.startLabel} ${
+          arenas.length === 1 ? primaryArena.sport : ''
+        } Slot on Schedule →`.replace(/\s+/g, ' ')
+      : `View ${arenas.length === 1 ? primaryArena.sport : 'Live'} Schedule →`
 
     return buildResponse({
       query: fullQuery,
       summary: {
         title: titlePrefix,
-        subtitle:
-          totalOpenCount > 0
-            ? `${totalOpenCount} of ${totalChecks} slot(s) OPEN${
-                targetDays.length === 1 ? ` on ${targetDays[0].shortLabel}` : ''
-              } · ${timeFilter.isPeak ? 'Peak Rates' : 'Standard Rates'}`
-            : `All ${totalChecks} requested slot(s) currently held`,
+        subtitle: subtitleText,
       },
       items,
       action: {
@@ -472,12 +530,9 @@ async function handleTimeAvailabilityQuery({
         arenaId: ctaArena.id,
         sport: ctaArena.sport,
         arenaName: ctaArena.name,
-        label:
-          totalOpenCount > 0
-            ? `Book ${timeFilter.startLabel} ${
-                arenas.length === 1 ? primaryArena.sport : ''
-              } Slot on Schedule →`.replace(/\s+/g, ' ')
-            : `View ${arenas.length === 1 ? primaryArena.sport : 'Live'} Schedule →`,
+        preselectSlot: timeFilter.rangeLabel,
+        preselectDate: dateFilter?.key || null,
+        label: actionLabel,
       },
       reply: `${titlePrefix}:\n${lines.join('\n')}`,
     })
@@ -595,7 +650,11 @@ async function handleTimeAvailabilityQuery({
   })
 }
 
-async function handleSportBookingQuery({ sportInfo, requestedHours }) {
+async function handleSportBookingQuery({
+  sportInfo,
+  requestedHours,
+  isPaymentIntent = false,
+}) {
   const queryPrefix = `Arena.findOne({ sport: ${sportInfo.regexLabel} })`
   const arena = await Arena.findOne(
     { sport: sportInfo.regex },
@@ -675,7 +734,24 @@ async function handleSportBookingQuery({ sportInfo, requestedHours }) {
     })
   }
 
-  const summary = requestedHours
+  if (isPaymentIntent) {
+    items.push({
+      type: 'metric',
+      label: 'Accepted Payment Modes',
+      note: SUPPORTED_PAYMENT_METHODS.map((m) => m.label).join(' · '),
+      value: 'Checkout Ready',
+      tone: 'emerald',
+    })
+  }
+
+  const summary = isPaymentIntent
+    ? {
+        title: `Booking & Payment Ready · ${arena.name}`,
+        subtitle: requestedHours
+          ? `${requestedHours}h Est: ${formatINR(stdTotal)} Std / ${formatINR(peakTotal)} Peak · ${lockedRows.length} held slot(s)`
+          : `Standard: ${formatINR(baseRate)}/hr · Peak: ${formatINR(peakRate)}/hr · ${lockedRows.length} held slot(s)`,
+      }
+    : requestedHours
     ? {
         title: `${arena.name} — ${requestedHours}-Hour Estimate`,
         subtitle: `Standard: ${formatINR(stdTotal)} · Peak: ${formatINR(peakTotal)} · ${lockedRows.length} held slot(s)`,
@@ -713,7 +789,9 @@ async function handleSportBookingQuery({ sportInfo, requestedHours }) {
       arenaId: arena.id,
       sport: arena.sport,
       arenaName: arena.name,
-      label: `Select ${arena.sport} Slots on Schedule →`,
+      label: isPaymentIntent
+        ? `Proceed to Book & Pay for ${arena.sport} →`
+        : `Select ${arena.sport} Slots on Schedule →`,
     },
     reply: lines.join('\n'),
   })
@@ -730,23 +808,26 @@ async function handleAdminQuery(q) {
       q
     )
 
-  // 0a. Specific time/day open availability check
-  if (
-    !asksFinancialOrLedger &&
-    !PAYMENT_INTENT_REGEX.test(q) &&
-    (timeFilter || dateFilter)
-  ) {
+  const isPaymentIntent = PAYMENT_INTENT_REGEX.test(q)
+
+  // 0a. Specific time/day open availability & booking/payment quote check
+  if (!asksFinancialOrLedger && (timeFilter || dateFilter)) {
     return handleTimeAvailabilityQuery({
       sportInfo,
       timeFilter,
       dateFilter,
       requestedHours,
+      isPaymentIntent,
     })
   }
 
-  // 0b. Sport-specific booking/rate/duration quote
-  if (sportInfo && !asksFinancialOrLedger && !PAYMENT_INTENT_REGEX.test(q)) {
-    return handleSportBookingQuery({ sportInfo, requestedHours })
+  // 0b. Sport-specific booking/rate/duration & payment quote
+  if (sportInfo && !asksFinancialOrLedger) {
+    return handleSportBookingQuery({
+      sportInfo,
+      requestedHours,
+      isPaymentIntent,
+    })
   }
 
   // 0c. Payment options & live confirmed breakdown by paymentMethod
@@ -1280,23 +1361,26 @@ async function handlePlayerQuery(q, user) {
   const timeFilter = detectTimeFilter(q)
   const dateFilter = detectDateFilter(q)
 
-  // 0a. Specific time or day availability query (e.g., "at 8PM is there any slot available", "is football free on Wednesday at 6 AM?")
-  if (
-    !asksPersonal &&
-    !PAYMENT_INTENT_REGEX.test(q) &&
-    (timeFilter || dateFilter)
-  ) {
+  const isPaymentIntent = PAYMENT_INTENT_REGEX.test(q)
+
+  // 0a. Specific time or day availability & booking/payment quote (prioritized over generic payment list)
+  if (!asksPersonal && (timeFilter || dateFilter)) {
     return handleTimeAvailabilityQuery({
       sportInfo,
       timeFilter,
       dateFilter,
       requestedHours,
+      isPaymentIntent,
     })
   }
 
-  // 0b. Sport-specific booking, rate, availability & duration estimate (never mixes other sports)
-  if (sportInfo && !asksPersonal && !PAYMENT_INTENT_REGEX.test(q)) {
-    return handleSportBookingQuery({ sportInfo, requestedHours })
+  // 0b. Sport-specific booking, rate, availability, duration & payment quote
+  if (sportInfo && !asksPersonal) {
+    return handleSportBookingQuery({
+      sportInfo,
+      requestedHours,
+      isPaymentIntent,
+    })
   }
 
   // 0c. Supported payment options & user's own payment records (strictly scoped to user_id)
