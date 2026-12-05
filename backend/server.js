@@ -14,6 +14,12 @@ import {
   seedDatabase,
 } from './models.js'
 import { handleRbacChat } from './rbacChatbot.js'
+import {
+  isSmtpConfigured,
+  sendAdminNewBookingAlertEmail,
+  sendPlayerBookingPendingEmail,
+  sendPlayerStatusUpdateEmail,
+} from './mailer.js'
 
 const app = express()
 const PORT = Number(process.env.PORT) || 8000
@@ -427,9 +433,35 @@ app.post('/api/bookings', async (req, res) => {
       status: 'pending',
     })
 
-    return res
-      .status(201)
-      .json(serializeBooking(created, user.name, userPhone, user.email || ''))
+    const bookingRefId = `BK-${1040 + created.id}`
+    const emailDispatched = isSmtpConfigured() && Boolean(user.email)
+
+    void sendPlayerBookingPendingEmail({
+      to: user.email,
+      playerName: user.name,
+      bookingRefId,
+      bookings: [created],
+      equipment: verifiedEquipment,
+      paymentMethod,
+      paymentRef,
+      totalAmount,
+    })
+    void sendAdminNewBookingAlertEmail({
+      playerName: user.name,
+      playerPhone: userPhone,
+      playerEmail: user.email,
+      bookingRefId,
+      bookings: [created],
+      equipment: verifiedEquipment,
+      paymentMethod,
+      paymentRef,
+      totalAmount,
+    })
+
+    return res.status(201).json({
+      ...serializeBooking(created, user.name, userPhone, user.email || ''),
+      emailSent: emailDispatched,
+    })
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({
@@ -616,12 +648,36 @@ app.post('/api/bookings/batch', async (req, res) => {
       (sum, doc) => sum + Number(doc.amount || 0),
       0
     )
+    const emailDispatched = isSmtpConfigured() && Boolean(user.email)
+
+    void sendPlayerBookingPendingEmail({
+      to: user.email,
+      playerName: user.name,
+      bookingRefId: batchId,
+      bookings: createdDocs,
+      equipment: verifiedEquipment,
+      paymentMethod,
+      paymentRef,
+      totalAmount,
+    })
+    void sendAdminNewBookingAlertEmail({
+      playerName: user.name,
+      playerPhone: userPhone,
+      playerEmail: user.email,
+      bookingRefId: batchId,
+      bookings: createdDocs,
+      equipment: verifiedEquipment,
+      paymentMethod,
+      paymentRef,
+      totalAmount,
+    })
 
     return res.status(201).json({
       batchId,
       paymentMethod,
       paymentRef,
       totalAmount,
+      emailSent: emailDispatched,
       bookings: createdDocs.map((doc) =>
         serializeBooking(doc, user.name, userPhone, user.email || '')
       ),
@@ -728,14 +784,32 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
       .select('name phone email')
       .lean()
 
-    return res.json(
-      serializeBooking(
+    const emailDispatched =
+      isSmtpConfigured() && Boolean(bookingUser?.email)
+
+    void sendPlayerStatusUpdateEmail({
+      to: bookingUser?.email || '',
+      playerName: bookingUser?.name || '',
+      bookingId: updated.id,
+      arenaName: updated.arena_name,
+      date: updated.date,
+      slot: updated.slot,
+      equipment: updated.equipment,
+      paymentMethod: updated.paymentMethod,
+      paymentRef: updated.paymentRef,
+      amount: updated.amount,
+      status: nextStatus,
+    })
+
+    return res.json({
+      ...serializeBooking(
         updated,
         bookingUser?.name || '',
         bookingUser?.phone || '',
         bookingUser?.email || ''
-      )
-    )
+      ),
+      emailSent: emailDispatched,
+    })
   } catch {
     return res.status(500).json({ detail: 'Failed to update booking status.' })
   }
