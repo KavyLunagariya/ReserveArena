@@ -215,11 +215,18 @@ export async function sendPlayerBookingPendingEmail({
     `,
   })
 
-  return sendEmail({
+  const result = await sendEmail({
     to,
     subject: `[ReserveArena] Booking Submitted (${bookingRefId}) — Pending Approval`,
     html,
   })
+
+  if (result.emailSent) {
+    const { user: smtpUser } = getSmtpConfig()
+    console.log(`[Mailer] Pending receipt email sent from ${smtpUser} to ${to}`)
+  }
+
+  return result
 }
 
 export async function sendAdminNewBookingAlertEmail({
@@ -284,11 +291,18 @@ export async function sendAdminNewBookingAlertEmail({
     `,
   })
 
-  return sendEmail({
+  const result = await sendEmail({
     to: recipient,
     subject: `[Admin Alert] New Booking ${bookingRefId} from ${playerName || 'Player'} (${formatINR(totalAmount)})`,
     html,
   })
+
+  if (result.emailSent) {
+    const { user: smtpUser } = getSmtpConfig()
+    console.log(`[Mailer] Admin alert email sent from ${smtpUser} to ${recipient}`)
+  }
+
+  return result
 }
 
 export async function sendPlayerStatusUpdateEmail({

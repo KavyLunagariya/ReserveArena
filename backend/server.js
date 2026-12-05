@@ -415,12 +415,16 @@ app.post('/api/bookings', async (req, res) => {
       await User.updateOne({ id: user.id }, { phone: userPhone }).catch(() => {})
     }
 
+    const recipientEmail = String(user.email || req.body?.userEmail || '')
+      .trim()
+      .toLowerCase()
+
     const nextId = await getNextSequentialId(Booking)
     const created = await Booking.create({
       id: nextId,
       user_id: userId,
       userPhone,
-      userEmail: String(user.email || '').trim().toLowerCase(),
+      userEmail: recipientEmail,
       arena_id: arenaId,
       arena_name: arena.name,
       date,
@@ -435,22 +439,30 @@ app.post('/api/bookings', async (req, res) => {
     })
 
     const bookingRefId = `BK-${1040 + created.id}`
-    const emailDispatched = isSmtpConfigured() && Boolean(user.email)
 
-    void sendPlayerBookingPendingEmail({
-      to: user.email,
-      playerName: user.name,
-      bookingRefId,
-      bookings: [created],
-      equipment: verifiedEquipment,
-      paymentMethod,
-      paymentRef,
-      totalAmount,
-    })
+    let playerMailResult = { emailSent: false }
+    if (recipientEmail) {
+      playerMailResult = await Promise.race([
+        sendPlayerBookingPendingEmail({
+          to: recipientEmail,
+          playerName: user.name,
+          bookingRefId,
+          bookings: [created],
+          equipment: verifiedEquipment,
+          paymentMethod,
+          paymentRef,
+          totalAmount,
+        }),
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+        ),
+      ])
+    }
+
     void sendAdminNewBookingAlertEmail({
       playerName: user.name,
       playerPhone: userPhone,
-      playerEmail: user.email,
+      playerEmail: recipientEmail,
       bookingRefId,
       bookings: [created],
       equipment: verifiedEquipment,
@@ -460,8 +472,9 @@ app.post('/api/bookings', async (req, res) => {
     })
 
     return res.status(201).json({
-      ...serializeBooking(created, user.name, userPhone, user.email || ''),
-      emailSent: emailDispatched,
+      ...serializeBooking(created, user.name, userPhone, recipientEmail),
+      emailSent: Boolean(playerMailResult?.emailSent),
+      recipientEmail,
     })
   } catch (err) {
     if (err?.code === 11000) {
@@ -624,13 +637,17 @@ app.post('/api/bookings/batch', async (req, res) => {
       await User.updateOne({ id: user.id }, { phone: userPhone }).catch(() => {})
     }
 
+    const recipientEmail = String(user.email || req.body?.userEmail || '')
+      .trim()
+      .toLowerCase()
+
     // 2. Build documents with sequential IDs and shared batchId
     let nextId = await getNextSequentialId(Booking)
     const docsToInsert = preparedItems.map((entry, idx) => ({
       id: nextId + idx,
       user_id: userId,
       userPhone,
-      userEmail: String(user.email || '').trim().toLowerCase(),
+      userEmail: recipientEmail,
       arena_id: entry.arena.id,
       arena_name: entry.arena.name,
       date: entry.date,
@@ -650,22 +667,30 @@ app.post('/api/bookings/batch', async (req, res) => {
       (sum, doc) => sum + Number(doc.amount || 0),
       0
     )
-    const emailDispatched = isSmtpConfigured() && Boolean(user.email)
 
-    void sendPlayerBookingPendingEmail({
-      to: user.email,
-      playerName: user.name,
-      bookingRefId: batchId,
-      bookings: createdDocs,
-      equipment: verifiedEquipment,
-      paymentMethod,
-      paymentRef,
-      totalAmount,
-    })
+    let playerMailResult = { emailSent: false }
+    if (recipientEmail) {
+      playerMailResult = await Promise.race([
+        sendPlayerBookingPendingEmail({
+          to: recipientEmail,
+          playerName: user.name,
+          bookingRefId: batchId,
+          bookings: createdDocs,
+          equipment: verifiedEquipment,
+          paymentMethod,
+          paymentRef,
+          totalAmount,
+        }),
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+        ),
+      ])
+    }
+
     void sendAdminNewBookingAlertEmail({
       playerName: user.name,
       playerPhone: userPhone,
-      playerEmail: user.email,
+      playerEmail: recipientEmail,
       bookingRefId: batchId,
       bookings: createdDocs,
       equipment: verifiedEquipment,
@@ -679,9 +704,10 @@ app.post('/api/bookings/batch', async (req, res) => {
       paymentMethod,
       paymentRef,
       totalAmount,
-      emailSent: emailDispatched,
+      emailSent: Boolean(playerMailResult?.emailSent),
+      recipientEmail,
       bookings: createdDocs.map((doc) =>
-        serializeBooking(doc, user.name, userPhone, user.email || '')
+        serializeBooking(doc, user.name, userPhone, recipientEmail)
       ),
     })
   } catch (err) {
