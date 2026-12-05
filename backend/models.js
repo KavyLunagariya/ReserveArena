@@ -42,6 +42,7 @@ const bookingSchema = new mongoose.Schema(
     id: { type: Number, required: true, unique: true, index: true },
     user_id: { type: Number, required: true, index: true },
     userPhone: { type: String, default: '', trim: true },
+    userEmail: { type: String, default: '', lowercase: true, trim: true },
     arena_id: { type: Number, required: true, index: true },
     arena_name: { type: String, required: true },
     date: { type: String, required: true },

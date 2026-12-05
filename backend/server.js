@@ -420,6 +420,7 @@ app.post('/api/bookings', async (req, res) => {
       id: nextId,
       user_id: userId,
       userPhone,
+      userEmail: String(user.email || '').trim().toLowerCase(),
       arena_id: arenaId,
       arena_name: arena.name,
       date,
@@ -629,6 +630,7 @@ app.post('/api/bookings/batch', async (req, res) => {
       id: nextId + idx,
       user_id: userId,
       userPhone,
+      userEmail: String(user.email || '').trim().toLowerCase(),
       arena_id: entry.arena.id,
       arena_name: entry.arena.name,
       date: entry.date,
@@ -784,31 +786,48 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
       .select('name phone email')
       .lean()
 
-    const emailDispatched =
-      isSmtpConfigured() && Boolean(bookingUser?.email)
+    const playerName = bookingUser?.name || updated.userName || 'Player'
+    const playerPhone = bookingUser?.phone || updated.userPhone || ''
+    const playerEmail = String(
+      bookingUser?.email || updated.userEmail || ''
+    )
+      .trim()
+      .toLowerCase()
 
-    void sendPlayerStatusUpdateEmail({
-      to: bookingUser?.email || '',
-      playerName: bookingUser?.name || '',
-      bookingId: updated.id,
-      arenaName: updated.arena_name,
-      date: updated.date,
-      slot: updated.slot,
-      equipment: updated.equipment,
-      paymentMethod: updated.paymentMethod,
-      paymentRef: updated.paymentRef,
-      amount: updated.amount,
-      status: nextStatus,
-    })
+    let emailResult = { emailSent: false }
+    if (playerEmail) {
+      emailResult = await Promise.race([
+        sendPlayerStatusUpdateEmail({
+          to: playerEmail,
+          playerName,
+          bookingId: updated.id,
+          arenaName: updated.arena_name,
+          date: updated.date,
+          slot: updated.slot,
+          equipment: updated.equipment,
+          paymentMethod: updated.paymentMethod,
+          paymentRef: updated.paymentRef,
+          amount: updated.amount,
+          status: nextStatus,
+        }),
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+        ),
+      ])
+    }
+
+    const serializedBooking = serializeBooking(
+      updated,
+      playerName,
+      playerPhone,
+      playerEmail
+    )
 
     return res.json({
-      ...serializeBooking(
-        updated,
-        bookingUser?.name || '',
-        bookingUser?.phone || '',
-        bookingUser?.email || ''
-      ),
-      emailSent: emailDispatched,
+      ...serializedBooking,
+      booking: serializedBooking,
+      emailSent: Boolean(emailResult?.emailSent),
+      recipientEmail: playerEmail,
     })
   } catch {
     return res.status(500).json({ detail: 'Failed to update booking status.' })
