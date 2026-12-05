@@ -22,9 +22,11 @@ import {
 } from './models.js'
 import { handleRbacChat } from './rbacChatbot.js'
 import {
+  bookingCancelledTemplate,
+  bookingConfirmedTemplate,
   sendAdminNewBookingAlertEmail,
+  sendEmail,
   sendPlayerBookingPendingEmail,
-  sendPlayerStatusUpdateEmail,
   verifyMailerOnStartup,
 } from './mailer.js'
 
@@ -358,11 +360,18 @@ app.post('/api/bookings', async (req, res) => {
       startHour + durationHours
     )}`
 
-    const [user, arena, dbEquipment] = await Promise.all([
-      User.findOne({ id: userId }).lean(),
+    const [initialUser, arena, dbEquipment] = await Promise.all([
+      Number.isFinite(userId) ? User.findOne({ id: userId }).lean() : Promise.resolve(null),
       Arena.findOne({ id: arenaId }).lean(),
       Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).lean(),
     ])
+
+    let user = initialUser
+    if (!user && req.body?.userEmail) {
+      user = await User.findOne({
+        email: String(req.body.userEmail).trim().toLowerCase(),
+      }).lean()
+    }
 
     if (!user) {
       return res.status(404).json({ detail: 'User not found.' })
@@ -523,11 +532,18 @@ app.post('/api/bookings/batch', async (req, res) => {
       })
     }
 
-    const [user, allArenas, dbEquipment] = await Promise.all([
-      User.findOne({ id: userId }).lean(),
+    const [initialUser, allArenas, dbEquipment] = await Promise.all([
+      Number.isFinite(userId) ? User.findOne({ id: userId }).lean() : Promise.resolve(null),
       Arena.find({}).lean(),
       Equipment.find({}, { _id: 0, id: 1, name: 1, price: 1 }).lean(),
     ])
+
+    let user = initialUser
+    if (!user && req.body?.userEmail) {
+      user = await User.findOne({
+        email: String(req.body.userEmail).trim().toLowerCase(),
+      }).lean()
+    }
 
     if (!user) {
       return res.status(404).json({ detail: 'User not found.' })
@@ -812,28 +828,36 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
     if (!admin) return
 
     const idParam = String(req.params.id || '').trim()
-    const nextStatus = String(req.body?.status || '')
-      .trim()
+    const normalizedStatus = String(req.body?.status || '')
       .toLowerCase()
+      .trim()
 
-    if (!['confirmed', 'cancelled'].includes(nextStatus)) {
+    if (!['confirmed', 'cancelled'].includes(normalizedStatus)) {
       return res.status(400).json({
         detail: "Status must be either 'confirmed' or 'cancelled'.",
       })
     }
 
     let updated = null
+    const bkMatch = /^BK-(\d+)$/i.exec(idParam)
     if (/^[0-9a-fA-F]{24}$/.test(idParam) && mongoose.isValidObjectId(idParam)) {
       updated = await Booking.findByIdAndUpdate(
         idParam,
-        { status: nextStatus },
-        { new: true }
+        { status: normalizedStatus },
+        { returnDocument: 'after' }
+      ).lean()
+    } else if (bkMatch) {
+      const derivedId = Number(bkMatch[1]) - 1040
+      updated = await Booking.findOneAndUpdate(
+        { id: derivedId },
+        { status: normalizedStatus },
+        { returnDocument: 'after' }
       ).lean()
     } else if (!Number.isNaN(Number(idParam))) {
       updated = await Booking.findOneAndUpdate(
         { id: Number(idParam) },
-        { status: nextStatus },
-        { new: true }
+        { status: normalizedStatus },
+        { returnDocument: 'after' }
       ).lean()
     }
 
@@ -841,37 +865,65 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
       return res.status(404).json({ detail: 'Booking not found.' })
     }
 
-    const bookingUser = await User.findOne({ id: updated.user_id })
+    let bookingUser = await User.findOne({ id: updated.user_id })
       .select('name phone email')
       .lean()
+    if (!bookingUser && updated.userName) {
+      bookingUser = await User.findOne({ name: updated.userName })
+        .select('name phone email')
+        .lean()
+    }
 
     const playerName = bookingUser?.name || updated.userName || 'Player'
     const playerPhone = bookingUser?.phone || updated.userPhone || ''
     const playerEmail = String(
-      bookingUser?.email || updated.userEmail || ''
+      updated.userEmail || bookingUser?.email || ''
     )
       .trim()
       .toLowerCase()
 
+    if (playerEmail && !updated.userEmail) {
+      await Booking.updateOne(
+        { _id: updated._id },
+        { userEmail: playerEmail }
+      ).catch(() => {})
+    }
+
+    console.log(
+      `[Admin Status Update] Booking ${updated.id} -> ${normalizedStatus} | Resolved playerEmail: ${playerEmail || 'NONE'}`
+    )
+
     let emailResult = {
       success: false,
       emailSent: false,
-      error: playerEmail ? null : 'No email on player account',
+      error: 'No player email on booking',
     }
-    if (playerEmail) {
+    if (playerEmail && playerEmail.includes('@')) {
+      const templateParams = {
+        playerName,
+        bookingId: updated.id,
+        arenaName: updated.arena_name,
+        date: updated.date,
+        slot: updated.slot,
+        equipment: updated.equipment,
+        paymentMethod: updated.paymentMethod,
+        paymentRef: updated.paymentRef,
+        amount: updated.amount,
+      }
+      const subject =
+        normalizedStatus === 'confirmed'
+          ? `Booking Confirmed: ${updated.arena_name} (${updated.date})`
+          : `Booking Cancelled: ${updated.arena_name} (${updated.date})`
+      const html =
+        normalizedStatus === 'confirmed'
+          ? bookingConfirmedTemplate(templateParams)
+          : bookingCancelledTemplate(templateParams)
+
       emailResult = await Promise.race([
-        sendPlayerStatusUpdateEmail({
+        sendEmail({
           to: playerEmail,
-          playerName,
-          bookingId: updated.id,
-          arenaName: updated.arena_name,
-          date: updated.date,
-          slot: updated.slot,
-          equipment: updated.equipment,
-          paymentMethod: updated.paymentMethod,
-          paymentRef: updated.paymentRef,
-          amount: updated.amount,
-          status: nextStatus,
+          subject,
+          html,
         }),
         new Promise((resolve) =>
           setTimeout(
@@ -885,6 +937,12 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
           )
         ),
       ])
+
+      if (emailResult?.success) {
+        console.log(
+          `[Mailer] ${normalizedStatus === 'confirmed' ? 'Confirmation' : 'Cancellation'} email sent to ${playerEmail} (BK-${1040 + updated.id})`
+        )
+      }
     }
 
     const serializedBooking = serializeBooking(

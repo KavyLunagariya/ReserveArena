@@ -336,37 +336,34 @@ export async function sendAdminNewBookingAlertEmail({
   return result
 }
 
-export async function sendPlayerStatusUpdateEmail({
-  to,
+export function bookingConfirmedTemplate({
   playerName,
   bookingId,
+  id,
   arenaName,
+  arena_name,
   date,
   slot,
+  timeSlot,
   equipment = [],
   paymentMethod = 'UPI',
   paymentRef = '',
   amount = 0,
-  status = 'confirmed',
 }) {
-  const isConfirmed = String(status).toLowerCase() === 'confirmed'
-  const idLabel = bookingId ? `BK-${1040 + Number(bookingId)}` : 'Booking'
+  const numericId = bookingId ?? id
+  const idLabel = numericId ? `BK-${1040 + Number(numericId)}` : 'Booking'
+  const resolvedArena = arenaName || arena_name || 'ReserveArena Facility'
+  const resolvedSlot = slot || timeSlot || ''
   const eqLabel = escapeHtml(formatEquipmentList(equipment))
   const { user: smtpUser } = getSmtpConfig()
   const adminLabel = smtpUser || 'admin@reservearena.com'
 
-  const html = wrapEmailLayout({
-    badgeText: isConfirmed ? 'Booking Confirmed' : 'Booking Cancelled',
-    badgeBg: isConfirmed ? '#047857' : '#BE123C',
-    title: isConfirmed
-      ? 'Your Turf Booking is Confirmed!'
-      : `Your Turf Booking Was Cancelled (${idLabel})`,
-    subtitle: isConfirmed
-      ? `Great news, ${playerName || 'Player'} — your reservation is locked and ready for play.`
-      : `Hi ${playerName || 'Player'}, your reservation was cancelled and the time slot has been released.`,
-    footerNote: isConfirmed
-      ? `Approved by ReserveArena Admin (${adminLabel}) · Open Daily 06:00 AM – 10:00 PM`
-      : `Updated by ReserveArena Admin (${adminLabel}) · Open Daily 06:00 AM – 10:00 PM`,
+  return wrapEmailLayout({
+    badgeText: 'Booking Confirmed',
+    badgeBg: '#047857',
+    title: 'Your Turf Booking is Confirmed!',
+    subtitle: `Great news, ${playerName || 'Player'} — your reservation is locked and ready for play.`,
+    footerNote: `Approved by ReserveArena Admin (${adminLabel}) · Open Daily 06:00 AM – 10:00 PM`,
     bodyHtml: `
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#FAF9F6;border:1px solid #E7E5E4;border-radius:12px;overflow:hidden;">
         <tr>
@@ -379,7 +376,7 @@ export async function sendPlayerStatusUpdateEmail({
         </tr>
         <tr>
           <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Arena Name</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;font-weight:700;color:#112A24;">${escapeHtml(arenaName)}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;font-weight:700;color:#112A24;">${escapeHtml(resolvedArena)}</td>
         </tr>
         <tr>
           <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Date</td>
@@ -387,7 +384,7 @@ export async function sendPlayerStatusUpdateEmail({
         </tr>
         <tr>
           <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Time Slot</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;color:#112A24;">${escapeHtml(slot)}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;color:#112A24;">${escapeHtml(resolvedSlot)}</td>
         </tr>
         <tr>
           <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Equipment Add-ons</td>
@@ -399,23 +396,101 @@ export async function sendPlayerStatusUpdateEmail({
         </tr>
         <tr>
           <td style="padding:12px;font-size:14px;font-weight:700;color:#112A24;">Total Amount Paid</td>
-          <td style="padding:12px;text-align:right;font-size:16px;font-weight:700;color:${isConfirmed ? '#047857' : '#BE123C'};">${formatINR(amount)}</td>
+          <td style="padding:12px;text-align:right;font-size:16px;font-weight:700;color:#047857;">${formatINR(amount)}</td>
         </tr>
       </table>
     `,
   })
+}
+
+export function bookingCancelledTemplate({
+  playerName,
+  bookingId,
+  id,
+  arenaName,
+  arena_name,
+  date,
+  slot,
+  timeSlot,
+  equipment = [],
+  paymentMethod = 'UPI',
+  paymentRef = '',
+  amount = 0,
+}) {
+  const numericId = bookingId ?? id
+  const idLabel = numericId ? `BK-${1040 + Number(numericId)}` : 'Booking'
+  const resolvedArena = arenaName || arena_name || 'ReserveArena Facility'
+  const resolvedSlot = slot || timeSlot || ''
+  const eqLabel = escapeHtml(formatEquipmentList(equipment))
+  const { user: smtpUser } = getSmtpConfig()
+  const adminLabel = smtpUser || 'admin@reservearena.com'
+
+  return wrapEmailLayout({
+    badgeText: 'Booking Cancelled',
+    badgeBg: '#BE123C',
+    title: `Your Turf Booking Was Cancelled (${idLabel})`,
+    subtitle: `Hi ${playerName || 'Player'}, your reservation was cancelled and the time slot has been released back to the schedule.`,
+    footerNote: `Updated by ReserveArena Admin (${adminLabel}) · Open Daily 06:00 AM – 10:00 PM`,
+    bodyHtml: `
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#FAF9F6;border:1px solid #E7E5E4;border-radius:12px;overflow:hidden;">
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Player Name</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;font-weight:700;color:#112A24;">${escapeHtml(playerName || 'Player')}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Booking ID</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-family:monospace;font-size:13px;font-weight:700;color:#BE123C;">${escapeHtml(idLabel)}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Arena Name</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;font-weight:700;color:#112A24;">${escapeHtml(resolvedArena)}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Date</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;color:#112A24;">${escapeHtml(date)}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Time Slot</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:13px;color:#112A24;">${escapeHtml(resolvedSlot)}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Equipment Add-ons</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:12px;color:#112A24;">${eqLabel}</td>
+        </tr>
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;font-size:12px;color:#57534E;">Payment Method &amp; Ref</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #E7E5E4;text-align:right;font-size:12px;color:#112A24;">${escapeHtml(paymentMethod)}${paymentRef ? ` · ${escapeHtml(paymentRef)}` : ''}</td>
+        </tr>
+        <tr>
+          <td style="padding:12px;font-size:14px;font-weight:700;color:#112A24;">Amount</td>
+          <td style="padding:12px;text-align:right;font-size:16px;font-weight:700;color:#BE123C;">${formatINR(amount)}</td>
+        </tr>
+      </table>
+    `,
+  })
+}
+
+export async function sendPlayerStatusUpdateEmail(params) {
+  const isConfirmed = String(params.status || '').toLowerCase() === 'confirmed'
+  const idLabel = params.bookingId
+    ? `BK-${1040 + Number(params.bookingId)}`
+    : 'Booking'
+  const html = isConfirmed
+    ? bookingConfirmedTemplate(params)
+    : bookingCancelledTemplate(params)
 
   const result = await sendEmail({
-    to,
+    to: params.to,
     subject: isConfirmed
-      ? `[ReserveArena] Your Turf Booking is Confirmed! (${idLabel} · ${date})`
-      : `[ReserveArena] Booking Cancelled: ${arenaName} on ${date} (${idLabel})`,
+      ? `Booking Confirmed: ${params.arenaName} (${params.date})`
+      : `Booking Cancelled: ${params.arenaName} (${params.date})`,
     html,
   })
 
   if (result.emailSent) {
+    const { user: smtpUser } = getSmtpConfig()
     console.log(
-      `[Mailer] ${isConfirmed ? 'Confirmation' : 'Cancellation'} email sent from ${smtpUser} to ${to}`
+      `[Mailer] ${isConfirmed ? 'Confirmation' : 'Cancellation'} email sent from ${smtpUser} to ${params.to} (${idLabel})`
     )
   }
 
