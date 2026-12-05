@@ -15,6 +15,7 @@ import {
   Booking,
   Equipment,
   Expense,
+  SlotHold,
   User,
   getNextPlayerId,
   getNextSequentialId,
@@ -186,6 +187,251 @@ app.get('/api/schedule/meta', (_req, res) => {
     serverTimeIST: getNowIST(),
     rollingDays: getRollingScheduleDays(5),
   })
+})
+
+const HOLD_TTL_MS = 5 * 60 * 1000
+
+function resolveHoldSlots({ rawSlot = '', slots = [], durationHours } = {}) {
+  if (Array.isArray(slots) && slots.length > 0) {
+    const normalized = []
+    for (const s of slots) {
+      const h = parseStartHour(s)
+      if (h === null || h < OPENING_HOUR || h >= CLOSING_HOUR) return null
+      normalized.push(buildHourlySlotRange(h))
+    }
+    return normalized
+  }
+
+  const trimmed = String(rawSlot || '').trim()
+  if (!trimmed) return null
+
+  const parts = trimmed.split('-').map((p) => p.trim())
+  const startHour = parseStartHour(parts[0])
+  if (startHour === null || startHour < OPENING_HOUR || startHour >= CLOSING_HOUR) {
+    return null
+  }
+
+  let resolvedDuration = Number(durationHours)
+  if (!Number.isInteger(resolvedDuration) || resolvedDuration < 1) {
+    if (parts.length === 2) {
+      const endHour = parseStartHour(parts[1])
+      if (endHour !== null && endHour > startHour && endHour <= CLOSING_HOUR) {
+        resolvedDuration = endHour - startHour
+      }
+    }
+  }
+  if (!Number.isInteger(resolvedDuration) || resolvedDuration < 1 || resolvedDuration > 4) {
+    resolvedDuration = 1
+  }
+  if (startHour + resolvedDuration > CLOSING_HOUR) return null
+
+  return Array.from({ length: resolvedDuration }, (_, idx) =>
+    buildHourlySlotRange(startHour + idx)
+  )
+}
+
+// GET /api/holds — all currently active (unexpired) cart slot holds
+app.get('/api/holds', async (_req, res) => {
+  try {
+    const now = new Date()
+    const holds = await SlotHold.find(
+      { expiresAt: { $gt: now } },
+      { _id: 0, __v: 0 }
+    )
+      .sort({ expiresAt: 1 })
+      .lean()
+    return res.json({
+      holds,
+      serverNow: now.toISOString(),
+    })
+  } catch {
+    return res.status(500).json({ detail: 'Failed to load active slot holds.' })
+  }
+})
+
+// POST /api/holds — create or refresh a 5-minute temporary lock on slot(s)
+app.post('/api/holds', async (req, res) => {
+  try {
+    const arenaId = Number(req.body?.arenaId ?? req.body?.arena_id)
+    const date = String(req.body?.date || '').trim()
+    const userId = Number(req.body?.userId ?? req.body?.user_id)
+    const requestedName = String(req.body?.userName || '').trim()
+
+    if (!arenaId || !date || !userId) {
+      return res.status(400).json({
+        error: 'arenaId, date, and userId are required.',
+        detail: 'arenaId, date, and userId are required.',
+      })
+    }
+
+    const targetSlots = resolveHoldSlots({
+      rawSlot: req.body?.slot ?? req.body?.startSlot ?? '',
+      slots: req.body?.slots,
+      durationHours: req.body?.durationHours,
+    })
+
+    if (!targetSlots || targetSlots.length === 0) {
+      return res.status(400).json({
+        error: 'Selected slot must fall within operating hours (06:00 AM - 10:00 PM).',
+        detail: 'Selected slot must fall within operating hours (06:00 AM - 10:00 PM).',
+      })
+    }
+
+    const nowIST = getNowIST()
+    if (targetSlots.some((s) => isSlotExpired(date, s, nowIST))) {
+      const msg = `Slot ${targetSlots[0]} on ${date} has already passed and can no longer be locked.`
+      return res.status(400).json({ error: msg, detail: msg })
+    }
+
+    const [arena, userDoc] = await Promise.all([
+      Arena.findOne({ id: arenaId }).lean(),
+      User.findOne({ id: userId }, { _id: 0, id: 1, name: 1 }).lean(),
+    ])
+
+    const arenaName = String(req.body?.arenaName || arena?.name || `Arena #${arenaId}`).trim()
+    const holderName = String(requestedName || userDoc?.name || `Player #${userId}`).trim()
+
+    const legacyStartLabels = targetSlots.map((s) => s.split(' - ')[0].trim())
+    const bookingConflict = await Booking.findOne({
+      arena_id: arenaId,
+      date,
+      status: { $regex: /^(pending|confirmed)$/i },
+      $or: [
+        { slots: { $in: targetSlots } },
+        { slot: { $in: [...targetSlots, ...legacyStartLabels] } },
+      ],
+    }).lean()
+
+    if (bookingConflict) {
+      const msg = 'This slot is already booked or pending approval.'
+      return res.status(409).json({ error: msg, detail: msg })
+    }
+
+    const now = new Date()
+    const holdConflict = await SlotHold.findOne({
+      arenaId,
+      date,
+      slot: { $in: targetSlots },
+      expiresAt: { $gt: now },
+      holderUserId: { $ne: userId },
+    }).lean()
+
+    if (holdConflict) {
+      const msg = `Slot ${holdConflict.slot} is temporarily held in another player's checkout.`
+      return res.status(409).json({
+        error: msg,
+        detail: msg,
+        lockedBy: holdConflict.holderName,
+        expiresAt: holdConflict.expiresAt,
+      })
+    }
+
+    // Purge any stale expired holds on these slots before upserting
+    await SlotHold.deleteMany({
+      arenaId,
+      date,
+      slot: { $in: targetSlots },
+      expiresAt: { $lte: now },
+    })
+
+    const expiresAt = new Date(Date.now() + HOLD_TTL_MS)
+    const upsertedHolds = []
+
+    for (const slotRange of targetSlots) {
+      const doc = await SlotHold.findOneAndUpdate(
+        {
+          arenaId,
+          date,
+          slot: slotRange,
+          $or: [{ holderUserId: userId }, { expiresAt: { $lte: now } }],
+        },
+        {
+          $set: {
+            arenaId,
+            arenaName,
+            date,
+            slot: slotRange,
+            holderUserId: userId,
+            holderName,
+            expiresAt,
+          },
+          $setOnInsert: {
+            createdAt: now,
+          },
+        },
+        { upsert: true, new: true }
+      ).lean()
+      upsertedHolds.push(doc)
+    }
+
+    const serverNow = new Date().toISOString()
+    return res.status(201).json({
+      hold: upsertedHolds[0],
+      holds: upsertedHolds,
+      expiresAt: expiresAt.toISOString(),
+      serverNow,
+    })
+  } catch (err) {
+    if (err?.code === 11000) {
+      const msg = 'This slot was just locked in another player checkout.'
+      return res.status(409).json({ error: msg, detail: msg })
+    }
+    return res.status(500).json({ detail: 'Failed to lock slot hold.' })
+  }
+})
+
+// DELETE /api/holds — release one or more held slots (when removed from cart)
+app.delete('/api/holds', async (req, res) => {
+  try {
+    const payload = { ...(req.query || {}), ...(req.body || {}) }
+    const arenaId = Number(payload.arenaId ?? payload.arena_id)
+    const date = String(payload.date || '').trim()
+    const userIdRaw = payload.userId ?? payload.user_id
+    const userId = userIdRaw !== undefined && userIdRaw !== '' ? Number(userIdRaw) : null
+
+    if (!arenaId || !date) {
+      return res.status(400).json({ detail: 'arenaId and date are required.' })
+    }
+
+    const targetSlots = resolveHoldSlots({
+      rawSlot: payload.slot ?? payload.startSlot ?? '',
+      slots: payload.slots,
+      durationHours: payload.durationHours,
+    })
+
+    const filter = { arenaId, date }
+    if (targetSlots && targetSlots.length > 0) {
+      filter.slot = { $in: targetSlots }
+    }
+    if (userId) {
+      filter.holderUserId = userId
+    }
+
+    const result = await SlotHold.deleteMany(filter)
+    return res.json({
+      deletedCount: result.deletedCount || 0,
+      serverNow: new Date().toISOString(),
+    })
+  } catch {
+    return res.status(500).json({ detail: 'Failed to release slot hold.' })
+  }
+})
+
+// DELETE /api/holds/user/:userId — clear all active holds for a user on cart clear / logout
+app.delete('/api/holds/user/:userId', async (req, res) => {
+  try {
+    const userId = Number(req.params.userId)
+    if (!Number.isFinite(userId) || userId <= 0) {
+      return res.status(400).json({ detail: 'Valid numeric userId is required.' })
+    }
+    const result = await SlotHold.deleteMany({ holderUserId: userId })
+    return res.json({
+      deletedCount: result.deletedCount || 0,
+      serverNow: new Date().toISOString(),
+    })
+  } catch {
+    return res.status(500).json({ detail: 'Failed to clear user slot holds.' })
+  }
 })
 
 // POST /api/auth/signup
@@ -417,6 +663,26 @@ app.post('/api/bookings', async (req, res) => {
       })
     }
 
+    const nowForHold = new Date()
+    const activeHoldConflict = await SlotHold.findOne({
+      arenaId,
+      date,
+      slot: { $in: requestedSlots },
+      expiresAt: { $gt: nowForHold },
+      holderUserId: { $ne: userId },
+    }).lean()
+
+    if (activeHoldConflict) {
+      const msg = `Slot ${activeHoldConflict.slot} is currently held in another player's checkout until ${new Date(
+        activeHoldConflict.expiresAt
+      ).toLocaleTimeString('en-IN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'Asia/Kolkata',
+      })} IST.`
+      return res.status(409).json({ error: msg, detail: msg })
+    }
+
     // Authoritative pricing from live MongoDB Arena and Equipment documents
     const equipById = new Map(dbEquipment.map((e) => [e.id, e]))
     const equipByName = new Map(
@@ -472,6 +738,14 @@ app.post('/api/bookings', async (req, res) => {
       amount: totalAmount,
       status: 'pending',
     })
+
+    // Convert any temporary slot holds owned by the buyer into this confirmed booking record
+    await SlotHold.deleteMany({
+      arenaId,
+      date,
+      slot: { $in: requestedSlots },
+      holderUserId: userId,
+    }).catch(() => {})
 
     const bookingRefId = `BK-${1040 + created.id}`
 
@@ -680,6 +954,19 @@ app.post('/api/bookings/batch', async (req, res) => {
         })
       }
 
+      const activeHoldConflict = await SlotHold.findOne({
+        arenaId,
+        date,
+        slot: { $in: requestedSlots },
+        expiresAt: { $gt: new Date() },
+        holderUserId: { $ne: userId },
+      }).lean()
+
+      if (activeHoldConflict) {
+        const msg = `Slot hold conflict: ${arena.name} on ${date} (${activeHoldConflict.slot}) is currently locked in another player's checkout.`
+        return res.status(409).json({ error: msg, detail: msg })
+      }
+
       const isPeakStart = startHour >= 19
       const hourlyRate = isPeakStart ? arena.peak_rate : arena.base_rate
       const courtPrice = hourlyRate * durationHours
@@ -728,6 +1015,19 @@ app.post('/api/bookings/batch', async (req, res) => {
     }))
 
     const createdDocs = await Booking.insertMany(docsToInsert, { ordered: true })
+
+    // Release buyer's temporary SlotHold records now that bookings exist in MongoDB
+    const holdCleanupOr = preparedItems.map((entry) => ({
+      arenaId: entry.arena.id,
+      date: entry.date,
+      slot: { $in: entry.requestedSlots },
+    }))
+    if (holdCleanupOr.length > 0) {
+      await SlotHold.deleteMany({
+        holderUserId: userId,
+        $or: holdCleanupOr,
+      }).catch(() => {})
+    }
     const totalAmount = createdDocs.reduce(
       (sum, doc) => sum + Number(doc.amount || 0),
       0

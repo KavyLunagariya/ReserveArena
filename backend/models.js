@@ -102,12 +102,29 @@ const expenseSchema = new mongoose.Schema(
   { timestamps: true }
 )
 
+const slotHoldSchema = new mongoose.Schema({
+  arenaId: { type: Number, required: true, index: true },
+  arenaName: { type: String, default: '', trim: true },
+  date: { type: String, required: true, index: true },
+  slot: { type: String, required: true, trim: true },
+  holderUserId: { type: Number, required: true, index: true },
+  holderName: { type: String, default: 'Player', trim: true },
+  expiresAt: { type: Date, required: true },
+  createdAt: { type: Date, default: Date.now },
+})
+
+// Automatic MongoDB TTL cleanup + deterministic uniqueness per active slot
+slotHoldSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+slotHoldSchema.index({ arenaId: 1, date: 1, slot: 1 }, { unique: true })
+
 export const User = mongoose.models.User || mongoose.model('User', userSchema)
 export const Arena = mongoose.models.Arena || mongoose.model('Arena', arenaSchema)
 export const Equipment =
   mongoose.models.Equipment || mongoose.model('Equipment', equipmentSchema)
 export const Booking = mongoose.models.Booking || mongoose.model('Booking', bookingSchema)
 export const Expense = mongoose.models.Expense || mongoose.model('Expense', expenseSchema)
+export const SlotHold =
+  mongoose.models.SlotHold || mongoose.model('SlotHold', slotHoldSchema)
 
 export async function getNextPlayerId() {
   const last = await User.findOne({ id: { $lt: 999 } })
@@ -131,6 +148,7 @@ export async function ensureBookingIndexes() {
       await Booking.collection.dropIndex('arena_id_1_date_1_slot_1')
     }
     await Booking.syncIndexes()
+    await SlotHold.syncIndexes()
   } catch {
     // Collection may not exist yet; createIndexes will run on first insert
   }
