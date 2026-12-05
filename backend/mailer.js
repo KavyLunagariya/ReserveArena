@@ -1,19 +1,22 @@
+import dotenv from 'dotenv'
+import path from 'path'
+import { fileURLToPath } from 'url'
 import nodemailer from 'nodemailer'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+dotenv.config({ path: path.resolve(__dirname, '.env') })
 
 let cachedTransporter = null
 let cachedKey = ''
 
 function getSmtpConfig() {
-  const rawHost = String(process.env.SMTP_HOST || '').trim()
-  const host = !rawHost || rawHost.includes('@') ? 'smtp.gmail.com' : rawHost
-  const rawPort = Number(process.env.SMTP_PORT || 587)
-  const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 587
-  const user = String(process.env.SMTP_USER || '').trim()
-  const pass = String(process.env.SMTP_PASS || '').trim()
+  const smtpUser = String(process.env.SMTP_USER || '').trim()
+  const smtpPass = String(process.env.SMTP_PASS || '').replace(/\s+/g, '')
   const adminEmail = String(
-    process.env.ADMIN_EMAIL || 'admin@reservearena.com'
+    process.env.ADMIN_EMAIL || smtpUser || 'admin@reservearena.com'
   ).trim()
-  return { host, port, user, pass, adminEmail }
+  return { user: smtpUser, pass: smtpPass, adminEmail }
 }
 
 export function isSmtpConfigured() {
@@ -22,18 +25,33 @@ export function isSmtpConfigured() {
 }
 
 function getTransporter() {
-  const { host, port, user, pass } = getSmtpConfig()
-  const key = `${host}:${port}:${user}:${pass}`
+  const { user, pass } = getSmtpConfig()
+  const key = `${user}:${pass}`
   if (!cachedTransporter || cachedKey !== key) {
     cachedTransporter = nodemailer.createTransport({
-      host,
-      port,
-      secure: port === 465,
+      service: 'gmail',
       auth: { user, pass },
     })
     cachedKey = key
   }
   return cachedTransporter
+}
+
+export async function verifyMailerOnStartup() {
+  if (!isSmtpConfigured()) {
+    console.warn('[Mailer Skipped] SMTP_USER or SMTP_PASS is not configured in backend/.env')
+    return { success: false, error: 'SMTP credentials not configured' }
+  }
+  const { user } = getSmtpConfig()
+  try {
+    const transporter = getTransporter()
+    await transporter.verify()
+    console.log(`[Mailer Ready] Gmail SMTP verified for ${user}`)
+    return { success: true, user }
+  } catch (err) {
+    console.error(`[Mailer Error] ${err?.message || err}`)
+    return { success: false, error: err?.message || 'SMTP verification failed' }
+  }
 }
 
 function escapeHtml(value) {
@@ -137,12 +155,17 @@ function buildSlotRowsHtml(bookings = []) {
 export async function sendEmail({ to, subject, html }) {
   const recipient = String(to || '').trim()
   if (!recipient) {
-    return { emailSent: false, reason: 'missing_recipient' }
+    return {
+      success: false,
+      emailSent: false,
+      error: 'Recipient email address is missing.',
+    }
   }
 
   if (!isSmtpConfigured()) {
-    console.warn('[Mailer Skipped: SMTP credentials not set]')
-    return { emailSent: false, reason: 'smtp_not_configured' }
+    const msg = 'SMTP credentials are not configured in backend/.env'
+    console.warn(`[Mailer Skipped] ${msg}`)
+    return { success: false, emailSent: false, error: msg }
   }
 
   try {
@@ -155,10 +178,18 @@ export async function sendEmail({ to, subject, html }) {
       subject,
       html,
     })
-    return { emailSent: true, messageId: info?.messageId || null, from: user, to: recipient }
+    return {
+      success: true,
+      emailSent: true,
+      messageId: info?.messageId || null,
+      from: user,
+      to: recipient,
+      error: null,
+    }
   } catch (err) {
-    console.error('[Mailer Error]:', err?.message || err)
-    return { emailSent: false, error: err?.message || 'SMTP send failed' }
+    const errMsg = err?.message || String(err) || 'SMTP send failed'
+    console.error(`[Mailer Error] Failed to send email to ${recipient}:`, err)
+    return { success: false, emailSent: false, error: errMsg }
   }
 }
 

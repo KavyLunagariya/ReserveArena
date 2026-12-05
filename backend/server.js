@@ -1,7 +1,14 @@
-import 'dotenv/config'
+import dotenv from 'dotenv'
+import path from 'path'
+import { fileURLToPath } from 'url'
 import cors from 'cors'
 import express from 'express'
 import mongoose from 'mongoose'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+dotenv.config({ path: path.resolve(__dirname, '.env') })
+
 import {
   ADMIN_EMAIL,
   Arena,
@@ -15,10 +22,10 @@ import {
 } from './models.js'
 import { handleRbacChat } from './rbacChatbot.js'
 import {
-  isSmtpConfigured,
   sendAdminNewBookingAlertEmail,
   sendPlayerBookingPendingEmail,
   sendPlayerStatusUpdateEmail,
+  verifyMailerOnStartup,
 } from './mailer.js'
 
 const app = express()
@@ -440,7 +447,11 @@ app.post('/api/bookings', async (req, res) => {
 
     const bookingRefId = `BK-${1040 + created.id}`
 
-    let playerMailResult = { emailSent: false }
+    let playerMailResult = {
+      success: false,
+      emailSent: false,
+      error: recipientEmail ? null : 'No email on player account',
+    }
     if (recipientEmail) {
       playerMailResult = await Promise.race([
         sendPlayerBookingPendingEmail({
@@ -454,7 +465,15 @@ app.post('/api/bookings', async (req, res) => {
           totalAmount,
         }),
         new Promise((resolve) =>
-          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+          setTimeout(
+            () =>
+              resolve({
+                success: false,
+                emailSent: false,
+                error: 'SMTP send timed out after 8s',
+              }),
+            8000
+          )
         ),
       ])
     }
@@ -473,8 +492,9 @@ app.post('/api/bookings', async (req, res) => {
 
     return res.status(201).json({
       ...serializeBooking(created, user.name, userPhone, recipientEmail),
-      emailSent: Boolean(playerMailResult?.emailSent),
+      emailSent: Boolean(playerMailResult?.success),
       recipientEmail,
+      emailError: playerMailResult?.error || null,
     })
   } catch (err) {
     if (err?.code === 11000) {
@@ -668,7 +688,11 @@ app.post('/api/bookings/batch', async (req, res) => {
       0
     )
 
-    let playerMailResult = { emailSent: false }
+    let playerMailResult = {
+      success: false,
+      emailSent: false,
+      error: recipientEmail ? null : 'No email on player account',
+    }
     if (recipientEmail) {
       playerMailResult = await Promise.race([
         sendPlayerBookingPendingEmail({
@@ -682,7 +706,15 @@ app.post('/api/bookings/batch', async (req, res) => {
           totalAmount,
         }),
         new Promise((resolve) =>
-          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+          setTimeout(
+            () =>
+              resolve({
+                success: false,
+                emailSent: false,
+                error: 'SMTP send timed out after 8s',
+              }),
+            8000
+          )
         ),
       ])
     }
@@ -704,8 +736,9 @@ app.post('/api/bookings/batch', async (req, res) => {
       paymentMethod,
       paymentRef,
       totalAmount,
-      emailSent: Boolean(playerMailResult?.emailSent),
+      emailSent: Boolean(playerMailResult?.success),
       recipientEmail,
+      emailError: playerMailResult?.error || null,
       bookings: createdDocs.map((doc) =>
         serializeBooking(doc, user.name, userPhone, recipientEmail)
       ),
@@ -820,7 +853,11 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
       .trim()
       .toLowerCase()
 
-    let emailResult = { emailSent: false }
+    let emailResult = {
+      success: false,
+      emailSent: false,
+      error: playerEmail ? null : 'No email on player account',
+    }
     if (playerEmail) {
       emailResult = await Promise.race([
         sendPlayerStatusUpdateEmail({
@@ -837,7 +874,15 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
           status: nextStatus,
         }),
         new Promise((resolve) =>
-          setTimeout(() => resolve({ emailSent: false, reason: 'timeout' }), 6000)
+          setTimeout(
+            () =>
+              resolve({
+                success: false,
+                emailSent: false,
+                error: 'SMTP send timed out after 8s',
+              }),
+            8000
+          )
         ),
       ])
     }
@@ -852,8 +897,9 @@ app.patch('/api/admin/bookings/:id/status', async (req, res) => {
     return res.json({
       ...serializedBooking,
       booking: serializedBooking,
-      emailSent: Boolean(emailResult?.emailSent),
+      emailSent: Boolean(emailResult?.success),
       recipientEmail: playerEmail,
+      emailError: emailResult?.error || null,
     })
   } catch {
     return res.status(500).json({ detail: 'Failed to update booking status.' })
@@ -1000,6 +1046,7 @@ async function startServer() {
     await mongoose.connect(MONGODB_URI, { w: 'majority' })
     console.log('Connected to MongoDB Atlas successfully')
     await seedDatabase()
+    await verifyMailerOnStartup()
     app.listen(PORT, () => {
       console.log(`ReserveArena Express API listening on http://localhost:${PORT}`)
     })
