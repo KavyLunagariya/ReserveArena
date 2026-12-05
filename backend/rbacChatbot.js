@@ -6,6 +6,9 @@ const BLOCKED_KEYWORDS_REGEX =
 const PAYMENT_KEYWORDS_REGEX =
   /\b(payment|payments|pay|upi|card|cash|counter|checkout|method|methods)\b/i
 
+const EQUIPMENT_KEYWORDS_REGEX =
+  /\b(equipment|gear|rental|rentals|rent|addon|addons|paddle|paddles|bib|bibs|kit|kits|ball|balls|stumps|bat|bats|racket|rackets)\b/i
+
 const SCHEDULE_DAYS = [
   { key: '2026-12-07', dayName: 'Monday', shortDay: 'Mon', shortLabel: 'Mon 7 Dec' },
   { key: '2026-12-08', dayName: 'Tuesday', shortDay: 'Tue', shortLabel: 'Tue 8 Dec' },
@@ -21,8 +24,132 @@ const ALL_OPERATING_HOURS = Array.from(
   (_, idx) => OPENING_HOUR + idx
 )
 
+const TYPO_ALIASES = {
+  comfirm: 'confirm',
+  confrm: 'confirm',
+  confrim: 'confirm',
+  confim: 'confirm',
+  comfirmed: 'confirmed',
+  confrmed: 'confirmed',
+  confrimed: 'confirmed',
+  approv: 'approve',
+  aprove: 'approve',
+  aproved: 'approved',
+  bookinbg: 'booking',
+  bokking: 'booking',
+  bookng: 'booking',
+  boook: 'book',
+  bookinbgs: 'bookings',
+  bokkings: 'bookings',
+  bookins: 'bookings',
+  resrvation: 'reservation',
+  reservtion: 'reservation',
+  reservetion: 'reservation',
+  cancle: 'cancel',
+  cancl: 'cancel',
+  cancell: 'cancel',
+  cancelation: 'cancellation',
+  equipmnt: 'equipment',
+  eqipment: 'equipment',
+  equpment: 'equipment',
+  eqipmnt: 'equipment',
+  avaiable: 'available',
+  avalable: 'available',
+  availabe: 'available',
+  availble: 'available',
+  avalible: 'available',
+  availabilty: 'availability',
+  paymnt: 'payment',
+  paymet: 'payment',
+  pyment: 'payment',
+  payemnt: 'payment',
+  paymant: 'payment',
+  pendng: 'pending',
+  pnding: 'pending',
+  futball: 'football',
+  footbal: 'football',
+  fotball: 'football',
+  pikleball: 'pickleball',
+  picklball: 'pickleball',
+  pickelball: 'pickleball',
+  criket: 'cricket',
+  crickett: 'cricket',
+  revnue: 'revenue',
+  revenu: 'revenue',
+  reveune: 'revenue',
+  expence: 'expenses',
+  expences: 'expenses',
+  expnse: 'expenses',
+  expnses: 'expenses',
+  proft: 'profit',
+  profitt: 'profit',
+}
+
+const DOMAIN_VOCAB = [
+  'confirm',
+  'confirmed',
+  'booking',
+  'bookings',
+  'cancel',
+  'cancelled',
+  'equipment',
+  'available',
+  'availability',
+  'payment',
+  'pending',
+  'schedule',
+  'football',
+  'pickleball',
+  'cricket',
+  'revenue',
+  'profit',
+  'expenses',
+]
+
 const NO_DB_MATCH_REPLY =
   'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
+
+function editDistance(a, b) {
+  const m = a.length
+  const n = b.length
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0))
+  for (let i = 0; i <= m; i += 1) dp[i][0] = i
+  for (let j = 0; j <= n; j += 1) dp[0][j] = j
+  for (let i = 1; i <= m; i += 1) {
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      )
+    }
+  }
+  return dp[m][n]
+}
+
+function normalizePromptTypos(rawText) {
+  return String(rawText || '')
+    .toLowerCase()
+    .replace(/\b[a-z]+\b/g, (token) => {
+      if (TYPO_ALIASES[token]) return TYPO_ALIASES[token]
+      if (token.length < 5 || DOMAIN_VOCAB.includes(token)) return token
+
+      const maxDist = token.length >= 7 ? 2 : 1
+      let bestMatch = null
+      let bestDist = Infinity
+      for (const word of DOMAIN_VOCAB) {
+        if (Math.abs(word.length - token.length) > maxDist) continue
+        if (word[0] !== token[0]) continue
+        const dist = editDistance(token, word)
+        if (dist <= maxDist && dist < bestDist) {
+          bestDist = dist
+          bestMatch = word
+        }
+      }
+      return bestMatch || token
+    })
+}
 
 function formatINR(value) {
   const num = Number(value || 0)
@@ -136,7 +263,6 @@ function matchArenasFromPrompt(q, liveArenas) {
 
   if (explicitMatches.length > 0) return explicitMatches
 
-  // Narrow by facility noun tokens only when user isn't asking broadly ("turf rates", "all arenas")
   const broadQuery = /\b(all|arenas|turfs|courts|rates|prices|pricing)\b/i.test(q)
   const targetedIntent =
     /\b(book|reserve|slot|slots|hour|hours|hr|hrs|open|free|available|availability|play)\b/i.test(
@@ -333,7 +459,6 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     })
   }
 
-  // General rate inquiry without time, date, duration, availability, or booking intent
   const asksRatesOnly =
     !timeFilter &&
     !dateFilter &&
@@ -418,7 +543,6 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
   }
   const fullQuery = queryParts.join('; ')
 
-  // Map `${arenaId}__${dateKey}__${hour24}` -> 'confirmed' | 'pending'
   const lockStatusMap = new Map()
   for (const row of lockedRows) {
     const status = String(row.status || 'pending').toLowerCase()
@@ -436,7 +560,6 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     ? distinctPaymentMethods.map((m) => String(m || '').trim()).filter(Boolean)
     : []
 
-  // Branch A: Specific clock hour requested (e.g., 8PM or 6 AM)
   if (timeFilter?.type === 'exact') {
     const targetHour = timeFilter.hour24
     const items = []
@@ -623,7 +746,6 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
     })
   }
 
-  // Branch B: Window / Day / Duration / Single-Sport quote (e.g., "book football for 5 hours" or "any morning slots on Monday?")
   const hoursToCheck = timeFilter?.hours24 || ALL_OPERATING_HOURS
   const items = []
   const lines = []
@@ -848,6 +970,183 @@ async function queryArenaAvailabilityAndQuotes({ entities, q }) {
   })
 }
 
+async function handleBookingStatusOrConfirmQuery({ q, user, entities }) {
+  const uid = Number(user.id)
+  const { matchedArenas, dateFilter } = entities
+
+  if (user.role === 'admin') {
+    const wantsAll = /\ball\b/i.test(q) && !/\bpending\b/i.test(q)
+    const dbFilter = wantsAll ? {} : { status: { $regex: /^pending$/i } }
+    if (dateFilter) dbFilter.date = dateFilter.key
+    if (matchedArenas?.length === 1) dbFilter.arena_id = matchedArenas[0].id
+
+    const bProj = {
+      _id: 0,
+      id: 1,
+      user_id: 1,
+      userPhone: 1,
+      arena_name: 1,
+      date: 1,
+      slot: 1,
+      amount: 1,
+      status: 1,
+    }
+    const query = formatMongoQuery(
+      'Booking',
+      'find',
+      wantsAll ? {} : { status: 'pending' },
+      bProj,
+      { date: 1, slot: 1 }
+    )
+
+    const [rows, users] = await Promise.all([
+      Booking.find(dbFilter, bProj).sort({ date: 1, slot: 1 }).lean(),
+      User.find({}, { _id: 0, id: 1, name: 1, phone: 1 }).lean(),
+    ])
+    const userById = new Map(users.map((u) => [u.id, u]))
+
+    const items = rows.slice(0, 10).map((r) => {
+      const owner = userById.get(r.user_id)
+      return {
+        type: 'booking',
+        id: r.id,
+        arenaName: r.arena_name,
+        date: formatNiceDate(r.date),
+        rawDate: r.date,
+        slot: r.slot,
+        amount: Number(r.amount || 0),
+        status: String(r.status || 'pending').toLowerCase(),
+        userName: owner?.name || `Member #${r.user_id}`,
+        userPhone: r.userPhone || owner?.phone || '',
+      }
+    })
+
+    return buildResponse({
+      query,
+      summary: {
+        title:
+          rows.length > 0
+            ? `Admin Action Queue — ${rows.length} Pending Booking(s)`
+            : 'Pending Booking Approvals — All Clear (0 Pending)',
+        subtitle:
+          rows.length > 0
+            ? 'Click Confirm in Admin Portal to lock slots & email player receipts'
+            : 'All submitted reservations have already been processed',
+      },
+      items:
+        items.length > 0
+          ? items
+          : [
+              {
+                type: 'metric',
+                label: 'Pending Approval Queue',
+                note: '0 bookings waiting for confirmation right now',
+                value: '0 Pending',
+                tone: 'emerald',
+              },
+            ],
+      action: {
+        type: 'OPEN_ADMIN',
+        label: 'Review & Confirm in Admin Portal →',
+      },
+      reply:
+        rows.length > 0
+          ? `Pending Bookings Awaiting Admin Approval (${rows.length}):\n${items
+              .map(
+                (b) =>
+                  `• #${b.id} ${b.arenaName} — ${b.date} · ${b.slot} · ${formatINR(b.amount)} (${b.userName})`
+              )
+              .join('\n')}`
+          : 'There are currently 0 pending bookings awaiting Admin confirmation in MongoDB.',
+    })
+  }
+
+  // Player booking confirmation / pending / status / cancellation query
+  const filter = { user_id: uid }
+  if (dateFilter) filter.date = dateFilter.key
+  if (matchedArenas?.length === 1) filter.arena_id = matchedArenas[0].id
+
+  const proj = {
+    _id: 0,
+    id: 1,
+    arena_name: 1,
+    date: 1,
+    slot: 1,
+    amount: 1,
+    status: 1,
+    paymentMethod: 1,
+  }
+  const query = formatMongoQuery('Booking', 'find', filter, proj, {
+    date: 1,
+    slot: 1,
+  })
+  const rows = await Booking.find(filter, proj).sort({ date: 1, slot: 1 }).lean()
+
+  const pendingRows = []
+  const confirmedRows = []
+  const cancelledRows = []
+  for (const r of rows) {
+    const s = String(r.status || 'pending').toLowerCase()
+    if (s === 'confirmed') confirmedRows.push(r)
+    else if (s === 'cancelled') cancelledRows.push(r)
+    else pendingRows.push(r)
+  }
+
+  const wantsCancelInfo = /\b(cancel|cancellation|cancelled)\b/i.test(q)
+  const orderedRows = wantsCancelInfo
+    ? [...pendingRows, ...confirmedRows, ...cancelledRows]
+    : [...pendingRows, ...confirmedRows]
+
+  const items = [
+    {
+      type: 'metric',
+      label: wantsCancelInfo
+        ? 'How Confirmation & Cancellation Work'
+        : 'How Booking Confirmation Works',
+      note: wantsCancelInfo
+        ? 'Slots submitted on Schedule start PENDING; Owner Admin can Confirm or Cancel slots to release them back to Open.'
+        : pendingRows.length > 0
+        ? `You have ${pendingRows.length} pending booking(s) awaiting Owner Admin approval (confirmation emails are sent automatically).`
+        : 'Slots selected in Schedule → Review & Pay start PENDING in MongoDB and are confirmed by the Owner Admin (with an email receipt).',
+      value: `${pendingRows.length} Pending · ${confirmedRows.length} Confirmed`,
+      tone: pendingRows.length > 0 ? 'amber' : 'emerald',
+    },
+    ...orderedRows.slice(0, 7).map((r) => ({
+      type: 'booking',
+      id: r.id,
+      arenaName: r.arena_name,
+      date: formatNiceDate(r.date),
+      rawDate: r.date,
+      slot: r.slot,
+      amount: Number(r.amount || 0),
+      status: String(r.status || 'pending').toLowerCase(),
+    })),
+  ]
+
+  return buildResponse({
+    query,
+    summary: {
+      title: `${user.name} — ${pendingRows.length} Pending · ${confirmedRows.length} Confirmed`,
+      subtitle: `${rows.length} total booking(s) in MongoDB (${cancelledRows.length} cancelled)`,
+    },
+    items,
+    action: {
+      type: 'OPEN_MY_BOOKINGS',
+      label: 'View My Bookings & Status →',
+    },
+    reply: [
+      `${user.name} — Live Booking Status (${pendingRows.length} Pending, ${confirmedRows.length} Confirmed, ${cancelledRows.length} Cancelled):`,
+      '• Workflow: Bookings submitted via Schedule checkout are saved as PENDING and confirmed by the Owner Admin, who sends a confirmation email to your registered address.',
+      ...orderedRows
+        .slice(0, 6)
+        .map(
+          (r) =>
+            `• #${r.id} ${r.arena_name} — ${formatNiceDate(r.date)} · ${r.slot} · ${formatINR(r.amount)} [${String(r.status).toUpperCase()}]`
+        ),
+    ].join('\n'),
+  })
+}
+
 async function handleAdminFinancialOrLedger({ q, entities }) {
   const { matchedArenas, dateFilter, statusFilter, isPaymentQuery } = entities
 
@@ -953,8 +1252,8 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
     })
   }
 
-  // 3. Net Profit
-  if (/\b(profit|net|margin)\b/i.test(q)) {
+  // 3. Gross Revenue, Net Profit & Pending Summary
+  if (/\b(revenue|earning|earnings|income|profit|net|margin)\b/i.test(q)) {
     const bPipe = [
       { $group: { _id: { $toLower: '$status' }, amount: { $sum: '$amount' }, count: { $sum: 1 } } },
     ]
@@ -1025,59 +1324,7 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
     })
   }
 
-  // 4. Gross Revenue
-  if (/\b(revenue|earning|earnings|income)\b/i.test(q)) {
-    const pipeline = [
-      { $group: { _id: { $toLower: '$status' }, amount: { $sum: '$amount' }, count: { $sum: 1 } } },
-    ]
-    const query = `Booking.aggregate(${formatMongoValue(pipeline)})`
-    const statusRows = await Booking.aggregate(pipeline)
-
-    const conf = statusRows.find((r) => r._id === 'confirmed')
-    const pend = statusRows.find((r) => r._id === 'pending')
-    const grossRevenue = Number(conf?.amount || 0)
-    const confirmedCount = Number(conf?.count || 0)
-    const pendingValue = Number(pend?.amount || 0)
-    const pendingCount = Number(pend?.count || 0)
-
-    if (confirmedCount === 0 && pendingCount === 0) {
-      return buildResponse({
-        query,
-        reply: 'The bookings collection currently has 0 records (confirmed revenue: ₹0).',
-      })
-    }
-
-    return buildResponse({
-      query,
-      summary: {
-        title: 'Revenue Summary',
-        subtitle: `${confirmedCount} Confirmed · ${pendingCount} Pending`,
-      },
-      items: [
-        {
-          type: 'metric',
-          label: 'Confirmed Gross Revenue',
-          value: formatINR(grossRevenue),
-          note: `${confirmedCount} confirmed booking(s)`,
-          tone: 'emerald',
-        },
-        {
-          type: 'metric',
-          label: 'Pending Approval Value',
-          value: formatINR(pendingValue),
-          note: `${pendingCount} excluded until confirmed`,
-          tone: 'amber',
-        },
-      ],
-      reply: [
-        'Revenue Summary:',
-        `• Confirmed Gross Revenue: ${formatINR(grossRevenue)} (${confirmedCount} confirmed)`,
-        `• Pending Approval Value: ${formatINR(pendingValue)} (${pendingCount} awaiting approval)`,
-      ].join('\n'),
-    })
-  }
-
-  // 5. Expenses
+  // 4. Expenses
   if (/\b(expense|expenses|cost|costs|maintenance|wages|electricity|spend)\b/i.test(q)) {
     const expProj = { _id: 0, category: 1, amount: 1, date: 1 }
     const expPipe = [
@@ -1119,7 +1366,7 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
     })
   }
 
-  // 6. Registered Users Count
+  // 5. Registered Users Count
   if (/\b(user|users|player|players|member|members|customer|customers|account|accounts)\b/i.test(q)) {
     const query = formatMongoQuery('User', 'countDocuments', { role: 'user' })
     const playerCount = await User.countDocuments({ role: 'user' })
@@ -1133,7 +1380,7 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
     })
   }
 
-  // 7. Admin Bookings / Booked Slots with Contact Join
+  // 6. Admin Bookings / Booked Slots with Contact Join
   const asksBookedSlots =
     /\b(booking|bookings|reservation|reservations|booked\s+slots?|pending|confirmed|cancelled|schedule)\b/i.test(
       q
@@ -1218,6 +1465,10 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
         }`,
       },
       items,
+      action:
+        pend > 0
+          ? { type: 'OPEN_ADMIN', label: 'Review Pending in Admin Portal →' }
+          : null,
       reply: items
         .map(
           (b) =>
@@ -1233,7 +1484,6 @@ async function handleAdminFinancialOrLedger({ q, entities }) {
 async function handlePersonalPlayerQuery({ q, uid, userName, entities }) {
   const { matchedArenas, dateFilter, statusFilter, isPaymentQuery } = entities
 
-  // Personal spending aggregate
   if (/\b(spend|spent|paid)\b/i.test(q) && !isPaymentQuery) {
     const matchFilter = { user_id: uid, status: { $not: /^cancelled$/i } }
     const pipeline = [
@@ -1272,7 +1522,6 @@ async function handlePersonalPlayerQuery({ q, uid, userName, entities }) {
     })
   }
 
-  // Personal bookings / passes / payment history
   const filter = { user_id: uid }
   if (dateFilter) filter.date = dateFilter.key
   if (matchedArenas?.length === 1) filter.arena_id = matchedArenas[0].id
@@ -1338,6 +1587,10 @@ async function handlePersonalPlayerQuery({ q, uid, userName, entities }) {
       subtitle: `${conf} Confirmed · ${pend} Pending · ${canc} Cancelled`,
     },
     items,
+    action: {
+      type: 'OPEN_MY_BOOKINGS',
+      label: 'View My Bookings & Status →',
+    },
     reply: `${userName} — ${rows.length} Total Bookings (${conf} Confirmed · ${pend} Pending · ${canc} Cancelled):\n${items
       .map(
         (b) =>
@@ -1361,15 +1614,18 @@ export async function handleRbacChat({ message, userId }) {
     })
   }
 
-  const normalizedMessage = String(message || '').trim()
-  if (!normalizedMessage) {
+  const rawNormalized = String(message || '').trim()
+  if (!rawNormalized) {
     return buildResponse({
       reply: NO_DB_MATCH_REPLY,
       query: 'NO_DB_MATCH',
     })
   }
 
-  if (user.role !== 'admin' && BLOCKED_KEYWORDS_REGEX.test(normalizedMessage)) {
+  // Normalize typos before RBAC & entity extraction so typos never evade security or fail matching
+  const q = normalizePromptTypos(rawNormalized)
+
+  if (user.role !== 'admin' && BLOCKED_KEYWORDS_REGEX.test(q)) {
     return buildResponse({
       reply:
         "Access Denied: Financial metrics, operational expenses, and other players' private booking/account records are strictly restricted to the Owner Admin.",
@@ -1378,10 +1634,8 @@ export async function handleRbacChat({ message, userId }) {
     })
   }
 
-  const q = normalizedMessage.toLowerCase()
   const uid = Number(user.id)
 
-  // Always load live Arena definitions from MongoDB before extracting entities
   const liveArenas = await Arena.find(
     {},
     { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1, rating: 1 }
@@ -1391,13 +1645,26 @@ export async function handleRbacChat({ message, userId }) {
 
   const entities = extractEntities(q, liveArenas)
 
-  // 1. Admin-only financial / user count / club-wide bookings & payment breakdown
+  // 1. Booking confirmation, pending status, or cancellation workflow questions
+  const asksConfirmationOrCancel =
+    /\b(confirm|confirmed|approve|approved|pending|cancel|cancellation|cancelled|status)\b/i.test(
+      q
+    ) &&
+    !entities.timeFilter &&
+    !/\b(revenue|profit|expenses|total\s+revenue|booked\s+slots?)\b/i.test(q) &&
+    (/\b(how|can|why|what|is|are|my|booking|bookings|pending|cancel)\b/i.test(q))
+
+  if (asksConfirmationOrCancel) {
+    return handleBookingStatusOrConfirmQuery({ q, user, entities })
+  }
+
+  // 2. Admin-only financial / user count / club-wide bookings & payment breakdown
   if (user.role === 'admin') {
     const adminHandled = await handleAdminFinancialOrLedger({ q, entities })
     if (adminHandled) return adminHandled
   }
 
-  // 2. Player personal bookings, spend, passes, or payment history (strictly scoped to user_id)
+  // 3. Player personal bookings, spend, passes, or payment history
   const asksPersonal =
     /\b(my|mine)\b/i.test(q) &&
     /\b(booking|bookings|reservation|reservations|pass|passes|spend|spent|paid|total|status|history|payment|payments)\b/i.test(
@@ -1413,9 +1680,9 @@ export async function handleRbacChat({ message, userId }) {
     })
   }
 
-  // 3. Equipment add-ons (live MongoDB Equipment collection)
-  if (/\b(equipment|gear|rental|rentals|addon|addons|paddle|bib|bibs|kit|ball)\b/i.test(q)) {
-    const eqProj = { _id: 0, id: 1, name: 1, price: 1 }
+  // 4. Equipment add-ons (live MongoDB Equipment collection)
+  if (EQUIPMENT_KEYWORDS_REGEX.test(q) && !entities.matchedArenas) {
+    const eqProj = { _id: 0, id: 1, name: 1, category: 1, price: 1, unit: 1 }
     const query = formatMongoQuery('Equipment', 'find', {}, eqProj, { id: 1 })
     const rows = await Equipment.find({}, eqProj).sort({ id: 1 }).lean()
 
@@ -1430,22 +1697,22 @@ export async function handleRbacChat({ message, userId }) {
       query,
       summary: {
         title: 'Equipment Add-Ons',
-        subtitle: `${rows.length} live item(s) in MongoDB`,
+        subtitle: `${rows.length} live rental item(s) in MongoDB`,
       },
       items: rows.map((r) => ({
         type: 'equipment',
         id: r.id,
         title: r.name,
         price: Number(r.price || 0),
-        unit: 'per slot',
+        unit: r.unit || 'per slot',
       })),
       reply: `Equipment Add-Ons (${rows.length}):\n${rows
-        .map((r) => `• ${r.name} — ${formatINR(r.price)} / slot`)
+        .map((r) => `• ${r.name} — ${formatINR(r.price)} / ${r.unit || 'slot'}`)
         .join('\n')}`,
     })
   }
 
-  // 4. Standalone Payment Query (no sport/time/date entity — purely queries distinct paymentMethods + own bookings)
+  // 5. Standalone Payment Query (no sport/time/date entity)
   if (
     entities.isPaymentQuery &&
     !entities.matchedArenas &&
@@ -1513,7 +1780,7 @@ export async function handleRbacChat({ message, userId }) {
     })
   }
 
-  // 5. Arena Availability, Rates, Multi-Hour Quote & Booking/Payment CTA
+  // 6. Arena Availability, Rates, Multi-Hour Quote & Booking/Payment CTA
   const hasArenaOrAvailabilityIntent =
     Boolean(entities.matchedArenas) ||
     Boolean(entities.timeFilter) ||
