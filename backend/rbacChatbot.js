@@ -24,6 +24,21 @@ const SUPPORTED_PAYMENT_METHODS = [
   },
 ]
 
+const SCHEDULE_DAYS = [
+  { key: '2026-12-07', dayName: 'Monday', shortDay: 'Mon', shortLabel: 'Mon 7 Dec' },
+  { key: '2026-12-08', dayName: 'Tuesday', shortDay: 'Tue', shortLabel: 'Tue 8 Dec' },
+  { key: '2026-12-09', dayName: 'Wednesday', shortDay: 'Wed', shortLabel: 'Wed 9 Dec' },
+  { key: '2026-12-10', dayName: 'Thursday', shortDay: 'Thu', shortLabel: 'Thu 10 Dec' },
+  { key: '2026-12-11', dayName: 'Friday', shortDay: 'Fri', shortLabel: 'Fri 11 Dec' },
+]
+
+const OPENING_HOUR = 6
+const CLOSING_HOUR = 22
+const ALL_OPERATING_HOURS = Array.from(
+  { length: CLOSING_HOUR - OPENING_HOUR },
+  (_, idx) => OPENING_HOUR + idx
+)
+
 const NO_DB_MATCH_REPLY =
   'I can only answer questions backed by live ReserveArena database collections (Arenas, Equipment, Slots, Bookings, and—for Owner Admin—Revenue & Expenses).'
 
@@ -31,6 +46,64 @@ function formatINR(value) {
   const num = Number(value || 0)
   const prefix = num < 0 ? '-' : ''
   return `${prefix}₹${Math.abs(num).toLocaleString('en-IN')}`
+}
+
+function formatHourLabel(hour24) {
+  const normalized = ((Number(hour24) % 24) + 24) % 24
+  const period = normalized >= 12 ? 'PM' : 'AM'
+  const hour12 = normalized % 12 === 0 ? 12 : normalized % 12
+  return `${String(hour12).padStart(2, '0')}:00 ${period}`
+}
+
+function formatHourRange(hour24) {
+  return `${formatHourLabel(hour24)} - ${formatHourLabel(hour24 + 1)}`
+}
+
+function parseClockLabelToHour24(label) {
+  const match = /^(\d{1,2})(?::00)?\s*(am|pm)$/i.exec(String(label || '').trim())
+  if (!match) return null
+  let h = Number(match[1])
+  const meridiem = match[2].toUpperCase()
+  if (meridiem === 'AM' && h === 12) h = 0
+  if (meridiem === 'PM' && h !== 12) h += 12
+  return h
+}
+
+function extractBookingLockedHours(booking) {
+  const locked = new Set()
+  const entries = []
+  if (Array.isArray(booking.slots) && booking.slots.length > 0) {
+    entries.push(...booking.slots)
+  }
+  if (booking.slot) {
+    entries.push(booking.slot)
+  }
+
+  for (const rawEntry of entries) {
+    const parts = String(rawEntry || '')
+      .split('-')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (parts.length === 0) continue
+
+    const startH = parseClockLabelToHour24(parts[0])
+    if (startH === null) continue
+
+    if (parts.length >= 2) {
+      const parsedEnd = parseClockLabelToHour24(parts[1])
+      const endH =
+        parsedEnd !== null && parsedEnd > startH ? parsedEnd : startH + 1
+      for (let h = startH; h < endH; h += 1) {
+        locked.add(h)
+      }
+    } else {
+      const dur = Math.max(1, Number(booking.durationHours || 1))
+      for (let idx = 0; idx < dur; idx += 1) {
+        locked.add(startH + idx)
+      }
+    }
+  }
+  return locked
 }
 
 function formatNiceDate(rawDate) {
@@ -60,8 +133,9 @@ function detectSportIntent(q) {
     return { regex: /cricket/i, regexLabel: '/cricket/i', sport: 'Cricket' }
   }
   const hasBookingIntent =
-    /\b(book|reserve|slot|slots|hour|hours|hr|hrs|open|available|availability)\b/i.test(q) &&
-    !/\b(all|arenas|turfs|courts|rates|prices|pricing)\b/i.test(q)
+    /\b(book|reserve|slot|slots|hour|hours|hr|hrs|open|free|available|availability|play)\b/i.test(
+      q
+    ) && !/\b(all|arenas|turfs|courts|rates|prices|pricing)\b/i.test(q)
   if (hasBookingIntent) {
     if (/\bturf\b/i.test(q)) {
       return { regex: /football/i, regexLabel: '/football/i', sport: 'Football' }
@@ -84,6 +158,85 @@ function detectRequestedHours(q) {
   return Math.min(24, hrs)
 }
 
+function detectTimeFilter(q) {
+  const match = /\b(1[0-2]|0?[1-9])(?::00)?\s*(am|pm)\b/i.exec(q)
+  if (match) {
+    let hour24 = Number(match[1])
+    const meridiem = match[2].toUpperCase()
+    if (meridiem === 'AM' && hour24 === 12) hour24 = 0
+    if (meridiem === 'PM' && hour24 !== 12) hour24 += 12
+
+    const startLabel = formatHourLabel(hour24)
+    if (hour24 < OPENING_HOUR || hour24 >= CLOSING_HOUR) {
+      return {
+        type: 'exact',
+        outOfHours: true,
+        hour24,
+        startLabel,
+        rangeLabel: formatHourRange(hour24),
+        isPeak: false,
+      }
+    }
+    return {
+      type: 'exact',
+      outOfHours: false,
+      hour24,
+      startLabel,
+      rangeLabel: formatHourRange(hour24),
+      isPeak: hour24 >= 19,
+    }
+  }
+
+  if (/\b(peak|evening|night)\b/i.test(q)) {
+    return {
+      type: 'window',
+      label: 'Evening Peak (07:00 PM - 10:00 PM)',
+      hours24: [19, 20, 21],
+      isPeak: true,
+    }
+  }
+  if (/\bmorning\b/i.test(q)) {
+    return {
+      type: 'window',
+      label: 'Morning (06:00 AM - 12:00 PM)',
+      hours24: [6, 7, 8, 9, 10, 11],
+      isPeak: false,
+    }
+  }
+  if (/\bafternoon\b/i.test(q)) {
+    return {
+      type: 'window',
+      label: 'Afternoon (12:00 PM - 07:00 PM)',
+      hours24: [12, 13, 14, 15, 16, 17, 18],
+      isPeak: false,
+    }
+  }
+  return null
+}
+
+function detectDateFilter(q) {
+  const isoMatch = /\b(2026-12-(?:0[7-9]|1[01]))\b/.exec(q)
+  if (isoMatch) {
+    return SCHEDULE_DAYS.find((d) => d.key === isoMatch[1]) || null
+  }
+
+  const dayMonthMatch =
+    /\b0?(7|8|9|10|11)\s*(?:dec|december)\b/i.exec(q) ||
+    /\b(?:dec|december)\s*0?(7|8|9|10|11)\b/i.exec(q)
+  if (dayMonthMatch) {
+    const dayNum = String(dayMonthMatch[1]).padStart(2, '0')
+    return SCHEDULE_DAYS.find((d) => d.key === `2026-12-${dayNum}`) || null
+  }
+
+  if (/\b(mon|monday)\b/i.test(q)) return SCHEDULE_DAYS[0]
+  if (/\b(tue|tues|tuesday)\b/i.test(q)) return SCHEDULE_DAYS[1]
+  if (/\b(wed|wednesday)\b/i.test(q)) return SCHEDULE_DAYS[2]
+  if (/\b(thu|thur|thurs|thursday)\b/i.test(q)) return SCHEDULE_DAYS[3]
+  if (/\b(fri|friday)\b/i.test(q)) return SCHEDULE_DAYS[4]
+
+  return null
+}
+
 function buildResponse({
   reply,
   query,
@@ -103,6 +256,345 @@ function buildResponse({
   }
 }
 
+async function handleTimeAvailabilityQuery({
+  sportInfo,
+  timeFilter,
+  dateFilter,
+  requestedHours,
+}) {
+  if (timeFilter?.outOfHours) {
+    return buildResponse({
+      query: 'Arena.find({}, { _id: 0, id: 1, name: 1, sport: 1 })',
+      summary: {
+        title: `${timeFilter.startLabel} is Outside Club Hours`,
+        subtitle: 'ReserveArena is open daily 06:00 AM – 10:00 PM (last slot starts 09:00 PM)',
+      },
+      reply: `ReserveArena operates daily from 06:00 AM to 10:00 PM. ${timeFilter.startLabel} is outside operating hours—the latest bookable hour is 09:00 PM - 10:00 PM.`,
+    })
+  }
+
+  const arenaFilter = sportInfo ? { sport: sportInfo.regex } : {}
+  const arenaQueryLabel = sportInfo
+    ? `Arena.find({ sport: ${sportInfo.regexLabel} }, { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1 }).sort({ id: 1 })`
+    : 'Arena.find({}, { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1 }).sort({ id: 1 })'
+
+  const arenas = await Arena.find(arenaFilter, {
+    _id: 0,
+    id: 1,
+    name: 1,
+    sport: 1,
+    base_rate: 1,
+    peak_rate: 1,
+    rating: 1,
+  })
+    .sort({ id: 1 })
+    .lean()
+
+  if (arenas.length === 0) {
+    return buildResponse({
+      query: arenaQueryLabel,
+      reply: 'The arenas collection currently has 0 matching facilities.',
+    })
+  }
+
+  const arenaIds = arenas.map((a) => a.id)
+  const targetDays = dateFilter ? [dateFilter] : SCHEDULE_DAYS
+  const dateKeys = targetDays.map((d) => d.key)
+
+  const bookingFilter = {
+    arena_id: { $in: arenaIds },
+    date: { $in: dateKeys },
+    status: { $regex: /^(pending|confirmed)$/i },
+  }
+  const bookingQueryLabel = `Booking.find({ arena_id: { $in: [${arenaIds.join(', ')}] }, date: { $in: [${dateKeys
+    .map((d) => `'${d}'`)
+    .join(', ')}] }, status: /^(pending|confirmed)$/i }, { _id: 0, arena_id: 1, date: 1, slot: 1, slots: 1, durationHours: 1, status: 1 })`
+
+  const lockedBookings = await Booking.find(bookingFilter, {
+    _id: 0,
+    arena_id: 1,
+    date: 1,
+    slot: 1,
+    slots: 1,
+    durationHours: 1,
+    status: 1,
+  }).lean()
+
+  // Map `${arenaId}__${dateKey}__${hour24}` -> 'confirmed' | 'pending'
+  const lockStatusMap = new Map()
+  for (const b of lockedBookings) {
+    const status = String(b.status || 'pending').toLowerCase()
+    const hours = extractBookingLockedHours(b)
+    for (const h of hours) {
+      const key = `${b.arena_id}__${b.date}__${h}`
+      const prev = lockStatusMap.get(key)
+      if (!prev || status === 'confirmed') {
+        lockStatusMap.set(key, status)
+      }
+    }
+  }
+
+  const fullQuery = `${arenaQueryLabel}; ${bookingQueryLabel}`
+  const primaryArena = arenas[0]
+
+  // Case A: Exact clock time (e.g., 8PM / 06:00 AM)
+  if (timeFilter?.type === 'exact') {
+    const targetHour = timeFilter.hour24
+    const items = []
+    const lines = []
+    let totalOpenCount = 0
+    const totalChecks = arenas.length * targetDays.length
+    let firstOpenArena = null
+
+    for (const arena of arenas) {
+      const rate = timeFilter.isPeak
+        ? Number(arena.peak_rate || 0)
+        : Number(arena.base_rate || 0)
+      const rateTag = `${formatINR(rate)}/hr ${timeFilter.isPeak ? 'Peak' : 'Standard'}`
+      const quoteNote = requestedHours
+        ? ` · ${requestedHours}h est: ${formatINR(rate * requestedHours)}`
+        : ''
+
+      const openDays = []
+      const bookedDays = []
+      for (const day of targetDays) {
+        const lockStatus = lockStatusMap.get(`${arena.id}__${day.key}__${targetHour}`)
+        if (lockStatus) {
+          bookedDays.push({
+            label: day.shortLabel,
+            status: lockStatus.toUpperCase(),
+          })
+        } else {
+          openDays.push(day.shortLabel)
+        }
+      }
+
+      totalOpenCount += openDays.length
+      if (!firstOpenArena && openDays.length > 0) {
+        firstOpenArena = arena
+      }
+
+      const statusBadge =
+        openDays.length === 0
+          ? bookedDays[0]?.status === 'PENDING'
+            ? 'PENDING'
+            : 'BOOKED'
+          : targetDays.length === 1
+          ? 'OPEN'
+          : `${openDays.length}/${targetDays.length} OPEN`
+
+      items.push({
+        type: 'availability',
+        arenaId: arena.id,
+        arenaName: arena.name,
+        sport: arena.sport,
+        rateLabel: `${rateTag}${quoteNote}`,
+        timeLabel: timeFilter.rangeLabel,
+        statusBadge,
+        isOpen: openDays.length > 0,
+        openText:
+          openDays.length > 0
+            ? `Open: ${openDays.join(', ')}`
+            : `No open ${timeFilter.startLabel} slots`,
+        bookedText:
+          bookedDays.length > 0
+            ? `Held: ${bookedDays.map((b) => `${b.label} (${b.status})`).join(', ')}`
+            : '',
+      })
+
+      lines.push(
+        `• ${arena.name} (${rateTag}${quoteNote}): ${
+          openDays.length > 0 ? `OPEN on ${openDays.join(', ')}` : 'BOOKED'
+        }${
+          bookedDays.length > 0
+            ? ` | Held: ${bookedDays.map((b) => `${b.label} [${b.status}]`).join(', ')}`
+            : ''
+        }`
+      )
+    }
+
+    // If a specific single arena + specific day at an exact time is BOOKED, append open nearby alternatives on that same day
+    if (arenas.length === 1 && targetDays.length === 1 && totalOpenCount === 0) {
+      const onlyDay = targetDays[0]
+      const candidateHours = ALL_OPERATING_HOURS.filter((h) =>
+        timeFilter.isPeak ? h >= 19 : h < 12
+      )
+      const fallbackHours =
+        candidateHours.some(
+          (h) => !lockStatusMap.get(`${primaryArena.id}__${onlyDay.key}__${h}`)
+        )
+          ? candidateHours
+          : ALL_OPERATING_HOURS
+
+      const openAlternatives = fallbackHours.filter(
+        (h) => !lockStatusMap.get(`${primaryArena.id}__${onlyDay.key}__${h}`)
+      )
+
+      if (openAlternatives.length > 0) {
+        const preview = openAlternatives.slice(0, 6).map(formatHourLabel)
+        items.push({
+          type: 'metric',
+          label: `Other Open ${primaryArena.sport} Slots (${onlyDay.shortLabel})`,
+          note: `${preview.join(', ')}${openAlternatives.length > 6 ? ` +${openAlternatives.length - 6} more` : ''}`,
+          value: `${openAlternatives.length} Open`,
+          tone: 'emerald',
+        })
+        lines.push(
+          `• Other open slots on ${onlyDay.shortLabel}: ${preview.join(', ')}`
+        )
+      }
+    }
+
+    const scopeLabel =
+      targetDays.length === 1
+        ? targetDays[0].shortLabel
+        : `${SCHEDULE_DAYS[0].shortLabel} – ${SCHEDULE_DAYS[SCHEDULE_DAYS.length - 1].shortLabel}`
+    const titlePrefix =
+      arenas.length === 1
+        ? `${primaryArena.name} · ${timeFilter.rangeLabel}`
+        : `${timeFilter.rangeLabel} Availability (${scopeLabel})`
+    const ctaArena = firstOpenArena || primaryArena
+
+    return buildResponse({
+      query: fullQuery,
+      summary: {
+        title: titlePrefix,
+        subtitle:
+          totalOpenCount > 0
+            ? `${totalOpenCount} of ${totalChecks} slot(s) OPEN${
+                targetDays.length === 1 ? ` on ${targetDays[0].shortLabel}` : ''
+              } · ${timeFilter.isPeak ? 'Peak Rates' : 'Standard Rates'}`
+            : `All ${totalChecks} requested slot(s) currently held`,
+      },
+      items,
+      action: {
+        type: 'OPEN_SCHEDULE',
+        arenaId: ctaArena.id,
+        sport: ctaArena.sport,
+        arenaName: ctaArena.name,
+        label:
+          totalOpenCount > 0
+            ? `Book ${timeFilter.startLabel} ${
+                arenas.length === 1 ? primaryArena.sport : ''
+              } Slot on Schedule →`.replace(/\s+/g, ' ')
+            : `View ${arenas.length === 1 ? primaryArena.sport : 'Live'} Schedule →`,
+      },
+      reply: `${titlePrefix}:\n${lines.join('\n')}`,
+    })
+  }
+
+  // Case B: Day-only or Window (Morning / Afternoon / Peak) availability query
+  const hoursToCheck = timeFilter?.hours24 || ALL_OPERATING_HOURS
+  const windowLabel = timeFilter?.label || 'All Day (06:00 AM - 10:00 PM)'
+  const items = []
+  const lines = []
+  let grandOpenSlots = 0
+  let firstOpenArena = null
+
+  for (const arena of arenas) {
+    const rate =
+      timeFilter?.isPeak === true
+        ? Number(arena.peak_rate || 0)
+        : Number(arena.base_rate || 0)
+    const rateDesc =
+      timeFilter?.isPeak === true
+        ? `${formatINR(arena.peak_rate)}/hr Peak`
+        : timeFilter?.isPeak === false
+        ? `${formatINR(arena.base_rate)}/hr Standard`
+        : `${formatINR(arena.base_rate)} base / ${formatINR(arena.peak_rate)} peak`
+
+    let arenaOpenCount = 0
+    const dayHighlights = []
+    const heldHighlights = []
+
+    for (const day of targetDays) {
+      const openHours = []
+      const heldHours = []
+      for (const h of hoursToCheck) {
+        const lock = lockStatusMap.get(`${arena.id}__${day.key}__${h}`)
+        if (lock) {
+          heldHours.push(formatHourLabel(h))
+        } else {
+          openHours.push(formatHourLabel(h))
+        }
+      }
+      arenaOpenCount += openHours.length
+      if (targetDays.length === 1) {
+        if (openHours.length > 0) {
+          dayHighlights.push(
+            `${openHours.slice(0, 6).join(', ')}${
+              openHours.length > 6 ? ` (+${openHours.length - 6} more)` : ''
+            }`
+          )
+        }
+        if (heldHours.length > 0) {
+          heldHighlights.push(`${heldHours.join(', ')}`)
+        }
+      } else if (openHours.length > 0) {
+        dayHighlights.push(`${day.shortDay} (${openHours.length}/${hoursToCheck.length})`)
+      }
+    }
+
+    grandOpenSlots += arenaOpenCount
+    if (!firstOpenArena && arenaOpenCount > 0) {
+      firstOpenArena = arena
+    }
+
+    const totalPossible = targetDays.length * hoursToCheck.length
+    items.push({
+      type: 'availability',
+      arenaId: arena.id,
+      arenaName: arena.name,
+      sport: arena.sport,
+      rateLabel: `${rateDesc}${
+        requestedHours ? ` · ${requestedHours}h est: ${formatINR(rate * requestedHours)}` : ''
+      }`,
+      timeLabel: windowLabel,
+      statusBadge:
+        arenaOpenCount > 0 ? `${arenaOpenCount}/${totalPossible} OPEN` : 'FULL',
+      isOpen: arenaOpenCount > 0,
+      openText:
+        dayHighlights.length > 0
+          ? `Open: ${dayHighlights.join(', ')}`
+          : 'No open slots in this window',
+      bookedText:
+        heldHighlights.length > 0 ? `Held: ${heldHighlights.join(', ')}` : '',
+    })
+
+    lines.push(
+      `• ${arena.name} (${rateDesc}): ${arenaOpenCount}/${totalPossible} open (${
+        dayHighlights.join(', ') || 'None'
+      })`
+    )
+  }
+
+  const scopeTitle =
+    targetDays.length === 1
+      ? `${targetDays[0].shortLabel} · ${windowLabel}`
+      : `${windowLabel} (${SCHEDULE_DAYS[0].shortLabel} – ${SCHEDULE_DAYS[4].shortLabel})`
+  const ctaArena = firstOpenArena || primaryArena
+
+  return buildResponse({
+    query: fullQuery,
+    summary: {
+      title:
+        arenas.length === 1
+          ? `${primaryArena.name} — ${scopeTitle}`
+          : scopeTitle,
+      subtitle: `${grandOpenSlots} open hourly slot(s) found across ${arenas.length} arena(s)`,
+    },
+    items,
+    action: {
+      type: 'OPEN_SCHEDULE',
+      arenaId: ctaArena.id,
+      sport: ctaArena.sport,
+      arenaName: ctaArena.name,
+      label: `Select ${arenas.length === 1 ? primaryArena.sport : ctaArena.sport} Slots on Schedule →`,
+    },
+    reply: `${scopeTitle}:\n${lines.join('\n')}`,
+  })
+}
+
 async function handleSportBookingQuery({ sportInfo, requestedHours }) {
   const queryPrefix = `Arena.findOne({ sport: ${sportInfo.regexLabel} })`
   const arena = await Arena.findOne(
@@ -117,12 +609,12 @@ async function handleSportBookingQuery({ sportInfo, requestedHours }) {
     })
   }
 
-  const slotsQuery = `Booking.find({ arena_id: ${arena.id}, status: /^(pending|confirmed)$/i }, { date: 1, slot: 1, status: 1, _id: 0 }).sort({ date: 1, slot: 1 })`
+  const slotsQuery = `Booking.find({ arena_id: ${arena.id}, status: /^(pending|confirmed)$/i }, { date: 1, slot: 1, slots: 1, status: 1, _id: 0 }).sort({ date: 1, slot: 1 })`
   const fullQuery = `${queryPrefix}; ${slotsQuery}`
 
   const lockedRows = await Booking.find(
     { arena_id: arena.id, status: { $regex: /^(pending|confirmed)$/i } },
-    { date: 1, slot: 1, status: 1, _id: 0 }
+    { date: 1, slot: 1, slots: 1, status: 1, _id: 0 }
   )
     .sort({ date: 1, slot: 1 })
     .lean()
@@ -228,19 +720,36 @@ async function handleSportBookingQuery({ sportInfo, requestedHours }) {
 }
 
 async function handleAdminQuery(q) {
-  // 0. Sport-specific booking/rate/availability query
   const sportInfo = detectSportIntent(q)
   const requestedHours = detectRequestedHours(q)
-  if (
-    sportInfo &&
-    !/\b(revenue|profit|net|margin|expense|expenses|cost|by\s+arena|breakdown|all\s+bookings|booked\s+slots?)\b/i.test(
+  const timeFilter = detectTimeFilter(q)
+  const dateFilter = detectDateFilter(q)
+
+  const asksFinancialOrLedger =
+    /\b(revenue|profit|profits|net|margin|expense|expenses|cost|costs|by\s+arena|breakdown|all\s+bookings|booked\s+slots?|pending\s+bookings?|cancelled\s+bookings?)\b/i.test(
       q
     )
+
+  // 0a. Specific time/day open availability check
+  if (
+    !asksFinancialOrLedger &&
+    !PAYMENT_INTENT_REGEX.test(q) &&
+    (timeFilter || dateFilter)
   ) {
+    return handleTimeAvailabilityQuery({
+      sportInfo,
+      timeFilter,
+      dateFilter,
+      requestedHours,
+    })
+  }
+
+  // 0b. Sport-specific booking/rate/duration quote
+  if (sportInfo && !asksFinancialOrLedger && !PAYMENT_INTENT_REGEX.test(q)) {
     return handleSportBookingQuery({ sportInfo, requestedHours })
   }
 
-  // 0b. Payment options & live confirmed breakdown by paymentMethod
+  // 0c. Payment options & live confirmed breakdown by paymentMethod
   if (PAYMENT_INTENT_REGEX.test(q)) {
     const query =
       "Booking.distinct('paymentMethod'); Booking.aggregate([{ $match: { status: /^confirmed$/i } }, { $group: { _id: { $ifNull: ['$paymentMethod', 'UPI'] }, bookings: { $sum: 1 }, amount: { $sum: '$amount' } } }, { $sort: { amount: -1 } }])"
@@ -649,25 +1158,27 @@ async function handleAdminQuery(q) {
     })
   }
 
-  // 8. Bookings & Booked Slots overview (with player contact details for Admin)
+  // 8. Bookings & Booked Slots overview (with optional sport/date filters & player contact details for Admin)
   if (/\b(booking|bookings|reservation|reservations|slot|slots|booked|schedule|pending|confirmed|cancelled)\b/.test(q)) {
-    const query =
-      'Booking.find({}, { _id: 0, id: 1, user_id: 1, userPhone: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ id: -1 })'
+    const dbFilter = {}
+    if (dateFilter) dbFilter.date = dateFilter.key
+    if (sportInfo) dbFilter.arena_name = sportInfo.regex
+
+    const query = `Booking.find(${JSON.stringify(dbFilter)}, { _id: 0, id: 1, user_id: 1, userPhone: 1, arena_name: 1, date: 1, slot: 1, slots: 1, amount: 1, status: 1 }).sort({ id: -1 })`
     const [rows, users] = await Promise.all([
-      Booking.find(
-        {},
-        {
-          _id: 0,
-          id: 1,
-          user_id: 1,
-          userPhone: 1,
-          arena_name: 1,
-          date: 1,
-          slot: 1,
-          amount: 1,
-          status: 1,
-        }
-      )
+      Booking.find(dbFilter, {
+        _id: 0,
+        id: 1,
+        user_id: 1,
+        userPhone: 1,
+        arena_name: 1,
+        date: 1,
+        slot: 1,
+        slots: 1,
+        durationHours: 1,
+        amount: 1,
+        status: 1,
+      })
         .sort({ id: -1 })
         .lean(),
       User.find({}, { _id: 0, id: 1, name: 1, phone: 1 }).lean(),
@@ -676,7 +1187,7 @@ async function handleAdminQuery(q) {
     if (rows.length === 0) {
       return buildResponse({
         query,
-        reply: 'The bookings collection currently has 0 records.',
+        reply: 'The bookings collection currently has 0 matching records.',
       })
     }
 
@@ -725,7 +1236,7 @@ async function handleAdminQuery(q) {
       ? `Confirmed Booked Slots (${confirmedCount} of ${rows.length} Total)`
       : wantsPendingOnly
       ? `Pending Approval Slots (${pendingCount} of ${rows.length} Total)`
-      : `All Club Bookings — ${rows.length} Total`
+      : `Club Bookings — ${rows.length} Total`
 
     const lines = items.map(
       (b) =>
@@ -759,7 +1270,6 @@ async function handleAdminQuery(q) {
 async function handlePlayerQuery(q, user) {
   const uid = Number(user.id)
 
-  // 0a. Sport-specific booking, rate, availability & duration estimate (never mixes other sports)
   const asksPersonal =
     /\b(my|mine)\b/.test(q) &&
     /\b(booking|bookings|reservation|reservations|pass|passes|spend|spent|paid|total|status|history)\b/.test(
@@ -767,12 +1277,29 @@ async function handlePlayerQuery(q, user) {
     )
   const sportInfo = detectSportIntent(q)
   const requestedHours = detectRequestedHours(q)
+  const timeFilter = detectTimeFilter(q)
+  const dateFilter = detectDateFilter(q)
 
+  // 0a. Specific time or day availability query (e.g., "at 8PM is there any slot available", "is football free on Wednesday at 6 AM?")
+  if (
+    !asksPersonal &&
+    !PAYMENT_INTENT_REGEX.test(q) &&
+    (timeFilter || dateFilter)
+  ) {
+    return handleTimeAvailabilityQuery({
+      sportInfo,
+      timeFilter,
+      dateFilter,
+      requestedHours,
+    })
+  }
+
+  // 0b. Sport-specific booking, rate, availability & duration estimate (never mixes other sports)
   if (sportInfo && !asksPersonal && !PAYMENT_INTENT_REGEX.test(q)) {
     return handleSportBookingQuery({ sportInfo, requestedHours })
   }
 
-  // 0b. Supported payment options & user's own payment records (strictly scoped to user_id)
+  // 0c. Supported payment options & user's own payment records (strictly scoped to user_id)
   if (PAYMENT_INTENT_REGEX.test(q)) {
     const query = `Booking.distinct('paymentMethod'); Booking.find({ user_id: ${uid} }, { id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, paymentMethod: 1, paymentRef: 1, status: 1, _id: 0 }).sort({ id: -1 })`
     const [distinctRaw, myBookings] = await Promise.all([
@@ -963,8 +1490,8 @@ async function handlePlayerQuery(q, user) {
     })
   }
 
-  // 3. Slot Availability (pending + confirmed block slots; cancelled frees them; never leak user_id or amount)
-  if (!asksPersonal && /\b(slot|slots|available|availability|free|open|booked)\b/.test(q)) {
+  // 3. General Slot Availability (when no specific time/day was asked)
+  if (!asksPersonal && /\b(slot|slots|available|availability|free|open|booked|play)\b/.test(q)) {
     const query =
       'Booking.find({ status: /^(pending|confirmed)$/i }, { arena_name: 1, date: 1, slot: 1, status: 1, _id: 0 }).sort({ date: 1, slot: 1 })'
     const rows = await Booking.find(
@@ -1048,20 +1575,29 @@ async function handlePlayerQuery(q, user) {
     })
   }
 
-  // 5. Personal bookings (strictly scoped to user.id)
+  // 5. Personal bookings (strictly scoped to user.id, narrowed if sport/date specified)
   if (/\b(booking|bookings|reservation|reservations|pass|passes|schedule|status|pending|confirmed|cancelled)\b/.test(q)) {
-    const query = `Booking.find({ user_id: ${uid} }, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ id: -1 })`
-    const rows = await Booking.find(
-      { user_id: uid },
-      { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }
-    )
+    const filter = { user_id: uid }
+    if (dateFilter) filter.date = dateFilter.key
+    if (sportInfo) filter.arena_name = sportInfo.regex
+
+    const query = `Booking.find(${JSON.stringify(filter)}, { _id: 0, id: 1, arena_name: 1, date: 1, slot: 1, amount: 1, status: 1 }).sort({ id: -1 })`
+    const rows = await Booking.find(filter, {
+      _id: 0,
+      id: 1,
+      arena_name: 1,
+      date: 1,
+      slot: 1,
+      amount: 1,
+      status: 1,
+    })
       .sort({ id: -1 })
       .lean()
 
     if (rows.length === 0) {
       return buildResponse({
         query,
-        reply: 'The bookings collection currently has 0 reservations under your account.',
+        reply: 'The bookings collection currently has 0 matching reservations under your account.',
       })
     }
 
