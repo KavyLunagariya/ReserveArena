@@ -10,6 +10,7 @@ import {
   Ticket,
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
+import reserveArenaLogo from '../../assets/reserve-arena-logo.png'
 
 export default function Navbar({
   activeTab,
@@ -56,19 +57,18 @@ export default function Navbar({
     <header className="sticky top-0 z-40 w-full bg-[#172F25] text-white border-b border-[#22C55E]/20 shadow-sm">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between gap-4 h-16">
-          {/* Brand Wordmark */}
+          {/* Brand Emblem */}
           <button
             type="button"
             onClick={() => onTabChange('arenas')}
-            className="flex items-center gap-2.5 text-left group shrink-0 whitespace-nowrap cursor-pointer"
+            aria-label="ReserveArena Home"
+            className="flex items-center shrink-0 whitespace-nowrap cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A3FF12]"
           >
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#22C55E] text-[#101820] font-serif font-bold text-base tracking-tight shadow-sm transition-transform group-hover:scale-[1.03]">
-              RA
-            </div>
-            <div className="font-serif text-lg tracking-tight leading-none">
-              <span className="font-bold text-white">Reserve</span>
-              <span className="font-normal text-[#A3FF12]">Arena</span>
-            </div>
+            <img
+              src={reserveArenaLogo}
+              alt="ReserveArena"
+              className="h-11 sm:h-12 w-auto object-contain select-none transition-transform duration-200 hover:scale-105"
+            />
           </button>
 
           {/* Navigation Tabs */}
