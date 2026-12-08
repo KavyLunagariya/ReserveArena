@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { HERO_TURF_IMAGE } from '../api/constants'
 import { useAuth } from '../context/AuthContext'
+import reserveArenaLogo from '../assets/reserve-arena-logo.png'
 
 export default function AuthPage() {
   const { login, signup } = useAuth()
@@ -105,9 +106,11 @@ export default function AuthPage() {
         <div className="relative z-10 space-y-8">
           {/* Brand Wordmark */}
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#22C55E] text-[#101820] font-serif font-bold text-lg tracking-tight shadow-sm">
-              RA
-            </div>
+            <img
+              src={reserveArenaLogo}
+              alt="ReserveArena Logo"
+              className="h-11 sm:h-12 w-auto object-contain select-none"
+            />
             <div>
               <div className="font-serif text-xl tracking-tight leading-none">
                 <span className="font-bold text-white">Reserve</span>

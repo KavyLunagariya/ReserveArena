@@ -57,18 +57,21 @@ export default function Navbar({
     <header className="sticky top-0 z-40 w-full bg-[#172F25] text-white border-b border-[#22C55E]/20 shadow-sm">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between gap-4 h-16">
-          {/* Brand Emblem */}
+          {/* Brand Emblem & Wordmark */}
           <button
             type="button"
             onClick={() => onTabChange('arenas')}
             aria-label="ReserveArena Home"
-            className="flex items-center shrink-0 whitespace-nowrap cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A3FF12]"
+            className="flex items-center gap-2.5 shrink-0 whitespace-nowrap cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A3FF12]"
           >
             <img
               src={reserveArenaLogo}
-              alt="ReserveArena"
-              className="h-11 sm:h-12 w-auto object-contain select-none transition-transform duration-200 hover:scale-105"
+              alt="ReserveArena Logo"
+              className="h-10 sm:h-11 w-auto object-contain select-none"
             />
+            <span className="text-lg sm:text-xl font-bold tracking-tight text-white">
+              Reserve<span className="text-[#A3FF12]">Arena</span>
+            </span>
           </button>
 
           {/* Navigation Tabs */}
