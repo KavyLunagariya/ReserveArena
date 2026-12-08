@@ -1,4 +1,4 @@
-import { Arena, Booking, Equipment, Expense, User } from './models.js'
+import { Arena, Booking, Equipment, Expense, SlotHold, User } from './models.js'
 import {
   getNowIST,
   getRollingScheduleDays,
@@ -1729,6 +1729,177 @@ async function handlePersonalPlayerQuery({ q, uid, userName, entities }) {
   })
 }
 
+async function handleBookingWorkflowQuery({ liveArenas }) {
+  const liveDays = getLiveScheduleDays()
+  const dateKeys = liveDays.map((d) => d.key)
+  const now = new Date()
+  const nowIST = getNowIST(now)
+
+  const eqProj = { _id: 0, id: 1, name: 1, price: 1, unit: 1 }
+  const bookingProj = {
+    _id: 0,
+    arena_id: 1,
+    date: 1,
+    slot: 1,
+    slots: 1,
+    durationHours: 1,
+  }
+  const holdProj = { _id: 0, arenaId: 1, date: 1, slot: 1 }
+
+  const [liveEquipment, lockedBookings, activeHolds, distinctPaymentRaw] =
+    await Promise.all([
+      Equipment.find({}, eqProj).sort({ id: 1 }).lean(),
+      Booking.find(
+        {
+          date: { $in: dateKeys },
+          status: { $regex: /^(pending|confirmed)$/i },
+        },
+        bookingProj
+      ).lean(),
+      SlotHold.find(
+        {
+          date: { $in: dateKeys },
+          expiresAt: { $gt: now },
+        },
+        holdProj
+      ).lean(),
+      Booking.distinct('paymentMethod'),
+    ])
+
+  const occupiedKeys = new Set()
+  for (const row of lockedBookings) {
+    for (const h of extractBookingLockedHours(row)) {
+      occupiedKeys.add(`${row.arena_id}__${row.date}__${h}`)
+    }
+  }
+  for (const hold of activeHolds) {
+    const startH = parseSlotStartHour(hold.slot)
+    if (startH !== null) {
+      occupiedKeys.add(`${hold.arenaId}__${hold.date}__${startH}`)
+    }
+  }
+
+  let openSlotsCount = 0
+  let totalCheckableSlots = 0
+  for (const arena of liveArenas) {
+    for (const day of liveDays) {
+      for (const h of ALL_OPERATING_HOURS) {
+        const slotRange = `${formatHourLabel(h)} - ${formatHourLabel(h + 1)}`
+        if (isSlotExpired(day.key, slotRange, nowIST)) continue
+        totalCheckableSlots += 1
+        if (!occupiedKeys.has(`${arena.id}__${day.key}__${h}`)) {
+          openSlotsCount += 1
+        }
+      }
+    }
+  }
+
+  const arenaSummary =
+    liveArenas.length > 0
+      ? liveArenas
+          .map(
+            (a) =>
+              `${a.name} (${a.sport} · ${formatINR(a.base_rate)}/hr, Peak ${formatINR(
+                a.peak_rate
+              )}/hr)`
+          )
+          .join(' | ')
+      : '0 arenas configured in MongoDB'
+
+  const equipmentSummary =
+    liveEquipment.length > 0
+      ? liveEquipment
+          .map((e) => `${e.name} (${formatINR(e.price)})`)
+          .join(', ')
+      : 'No optional equipment add-ons configured in MongoDB right now'
+
+  const dbPaymentMethods = (Array.isArray(distinctPaymentRaw) ? distinctPaymentRaw : [])
+    .map((m) => String(m || '').trim())
+    .filter(Boolean)
+  const paymentOptionsText =
+    dbPaymentMethods.length > 0
+      ? Array.from(new Set([...dbPaymentMethods, 'Pay at Turf Counter'])).join(' / ')
+      : 'UPI / QR, Credit / Debit Card, or Pay at Turf Counter'
+
+  const windowSpan = `${liveDays[0]?.shortLabel} – ${
+    liveDays[liveDays.length - 1]?.shortLabel
+  }`
+
+  const queryAudit = [
+    "Arena.find({}, { _id: 0, id: 1, name: 1, sport: 1, base_rate: 1, peak_rate: 1 })",
+    formatMongoQuery('Equipment', 'find', {}, eqProj, { id: 1 }),
+    formatMongoQuery(
+      'Booking',
+      'find',
+      { date: { $in: dateKeys }, status: { $in: ['pending', 'confirmed'] } },
+      bookingProj
+    ),
+    formatMongoQuery(
+      'SlotHold',
+      'find',
+      { date: { $in: dateKeys }, expiresAt: { $gt: now.toISOString() } },
+      holdProj
+    ),
+  ].join('; ')
+
+  const step1Note = arenaSummary
+  const step2Note = `Rolling 5-day IST window (${windowSpan}, 06:00 AM – 10:00 PM). ${openSlotsCount} of ${totalCheckableSlots} slots currently open across all arenas (${lockedBookings.length} booking lock(s), ${activeHolds.length} active cart hold(s)).`
+  const step3Note = equipmentSummary
+  const step4Note = `Selected slots are locked for 5 minutes (SlotHold TTL). Complete checkout using ${paymentOptionsText} to generate an instant BK-XXXX pass in My Bookings & an email receipt.`
+
+  return buildResponse({
+    query: queryAudit,
+    summary: {
+      title: 'How to Book a Slot on ReserveArena',
+      subtitle: `${liveArenas.length} Live Arenas · ${openSlotsCount} Open Slots (${windowSpan})`,
+    },
+    items: [
+      {
+        type: 'metric',
+        label: '1. Choose an Arena',
+        note: step1Note,
+        value: `${liveArenas.length} Arenas`,
+        tone: 'emerald',
+      },
+      {
+        type: 'metric',
+        label: '2. Pick an Open Date & Time Slot',
+        note: step2Note,
+        value: `${openSlotsCount} Open`,
+        tone: openSlotsCount > 0 ? 'emerald' : 'amber',
+      },
+      {
+        type: 'metric',
+        label: '3. Add Optional Equipment',
+        note: step3Note,
+        value: `${liveEquipment.length} Add-ons`,
+        tone: 'emerald',
+      },
+      {
+        type: 'metric',
+        label: '4. Checkout & Confirmation',
+        note: step4Note,
+        value: '5m Hold Lock',
+        tone: 'amber',
+      },
+    ],
+    action: {
+      type: 'OPEN_SCHEDULE',
+      arenaId: liveArenas[0]?.id || 1,
+      sport: liveArenas[0]?.sport || 'Football',
+      arenaName: liveArenas[0]?.name || 'Schedule',
+      label: 'Open Live Schedule & Book →',
+    },
+    reply: [
+      `How to Book a Turf or Court (${liveArenas.length} Live Arenas · ${openSlotsCount} Open Slots):`,
+      `1. Choose an Arena — ${step1Note}`,
+      `2. Pick an Open Date & Time Slot — ${step2Note}`,
+      `3. Add Optional Equipment — ${step3Note}`,
+      `4. Checkout & Confirmation — ${step4Note}`,
+    ].join('\n'),
+  })
+}
+
 export async function handleRbacChat({ message, userId }) {
   const parsedId = Number(userId)
   const user = Number.isFinite(parsedId)
@@ -1807,6 +1978,24 @@ export async function handleRbacChat({ message, userId }) {
       userName: user.name,
       entities,
     })
+  }
+
+  // 3b. Booking & checkout workflow questions backed by live Arena, Equipment, Booking & SlotHold data
+  const asksBookingWorkflow =
+    !entities.matchedArenas &&
+    !entities.timeFilter &&
+    !entities.dateFilter &&
+    !entities.hoursCount &&
+    !/\b(my|mine)\b/i.test(q) &&
+    (/\b(how\s+(?:do|can|to)|steps?|process|procedure|guide|workflow|way\s+to|instructions?)\b.*\b(book|booking|reserve|reservation|slot|slots|pay|payment|checkout|rent|turf|court|arena)\b/i.test(
+      q
+    ) ||
+      /\b(book|booking|reserve|reservation|checkout)\b.*\b(process|steps?|procedure|guide|workflow|how)\b/i.test(
+        q
+      ))
+
+  if (asksBookingWorkflow) {
+    return handleBookingWorkflowQuery({ liveArenas })
   }
 
   // 4. Equipment add-ons (live MongoDB Equipment collection)
